@@ -1,0 +1,84 @@
+version: "3.8"
+
+services:
+  # ── MySQL Database ──
+  mysql:
+    image: mysql:8.0
+    container_name: nlquery-mysql
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-root_secret_2024}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-nlquery}
+      MYSQL_USER: ${MYSQL_USER:-nlquery_app}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-nlquery_secret_2024}
+    ports:
+      - "3306:3306"
+    volumes:
+      - mysql_data:/var/lib/mysql
+      - ./backend/database/seed.sql:/docker-entrypoint-initdb.d/01-seed.sql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-u", "root", "-p${MYSQL_ROOT_PASSWORD:-root_secret_2024}"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
+    networks:
+      - nlquery-net
+
+  # ── FastAPI Backend ──
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: nlquery-backend
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    environment:
+      MYSQL_HOST: mysql
+      MYSQL_PORT: 3306
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-nlquery}
+      MYSQL_USER: ${MYSQL_USER:-nlquery_app}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-nlquery_secret_2024}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-root_secret_2024}
+      MYSQL_READONLY_USER: ${MYSQL_READONLY_USER:-nlquery_readonly}
+      MYSQL_READONLY_PASSWORD: ${MYSQL_READONLY_PASSWORD:-readonly_secret_2024}
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+      NVIDIA_API_KEY: ${NVIDIA_API_KEY:-}
+      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+      DEFAULT_PROVIDER: ${DEFAULT_PROVIDER:-openrouter}
+      DEFAULT_MODEL: ${DEFAULT_MODEL:-deepseek/deepseek-chat-v3-0324:free}
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-all-MiniLM-L6-v2}
+      MAX_ROWS: ${MAX_ROWS:-1000}
+      QUERY_TIMEOUT_SECONDS: ${QUERY_TIMEOUT_SECONDS:-30}
+    depends_on:
+      mysql:
+        condition: service_healthy
+    volumes:
+      - embedding_cache:/app/cache
+    networks:
+      - nlquery-net
+
+  # ── Next.js Frontend ──
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: nlquery-frontend
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      NEXT_PUBLIC_API_URL: http://localhost:8000
+    depends_on:
+      - backend
+    networks:
+      - nlquery-net
+
+volumes:
+  mysql_data:
+  embedding_cache:
+
+networks:
+  nlquery-net:
+    driver: bridge

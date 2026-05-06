@@ -1,0 +1,234 @@
+"""
+Query API Route
+
+POST /v1/query — Main endpoint for text-to-SQL processing.
+Handles the full pipeline: generation, guardrails, execution, validation.
+"""
+
+import logging
+import uuid
+from typing import Optional
+
+from fastapi import APIRouter, Header
+from sqlalchemy import text
+
+from api.models import (
+    QueryRequest, QueryResponse, GuardrailResponse,
+    ConfidenceResponse, ConfidenceBreakdownResponse,
+    ClarificationOptionResponse,
+)
+from database.connection import get_app_session, app_engine
+from database.schema_extractor import SchemaExtractor
+from llm.client import LLMClient
+from sql.generator import generate_sql, resolve_ambiguity, validate_sql_syntax
+from sql.guardrails import SQLGuardrails
+from sql.executor import execute_query
+from sql.validator import (
+    back_translate_check, sanity_check, multi_query_validation, compute_confidence
+)
+
+logger = logging.getLogger(__name__)
+router = APIRouter()
+
+# Shared instances
+_llm_client = LLMClient()
+_schema_extractor = SchemaExtractor(app_engine)
+_guardrails = SQLGuardrails()
+
+
+@router.post("/query", response_model=QueryResponse)
+async def process_query(
+    request: QueryRequest,
+    x_session_id: Optional[str] = Header(default=None, alias="X-Session-ID"),
+) -> QueryResponse:
+    """
+    Process a natural language query through the full NLQuery pipeline.
+
+    Pipeline: Question → Generate SQL → Guardrails → Execute → Validate → Respond
+
+    Args:
+        request: QueryRequest with the natural language question.
+        x_session_id: Optional session ID for history tracking.
+
+    Returns:
+        QueryResponse with SQL, results, confidence, and guardrail status.
+    """
+    query_id = str(uuid.uuid4())
+    session_id = x_session_id or str(uuid.uuid4())
+    response = QueryResponse(query_id=query_id, provider=request.provider, model=request.model)
+
+    try:
+        # ── Step 1: Handle SQL override (user manually editing SQL) ──
+        if request.sql_override:
+            sql = request.sql_override
+            response.sql = sql
+            response.explanation = "User-provided SQL query (manually edited)"
+
+            # Still run through guardrails
+            gr = _guardrails.check(sql)
+            response.guardrail = GuardrailResponse(**gr.to_dict())
+
+            if not gr.passed:
+                response.guardrail_blocked = True
+                _save_history(query_id, session_id, request.question, sql, None, 0, 0, "blocked",
+                              gr.warnings, gr.blocked_reason, request.provider, request.model)
+                return response
+
+            exec_result = execute_query(gr.modified_sql or sql)
+            if exec_result.error:
+                response.error = exec_result.error
+                _save_history(query_id, session_id, request.question, sql, None, 0, 0, "error",
+                              gr.warnings, None, request.provider, request.model)
+                return response
+
+            response.results = exec_result.rows
+            response.columns = exec_result.columns
+            response.row_count = exec_result.row_count
+            response.execution_time_ms = exec_result.execution_time_ms
+
+            _save_history(query_id, session_id, request.question, sql, response.explanation,
+                          None, exec_result.execution_time_ms, "success", gr.warnings, None,
+                          request.provider, request.model, exec_result.row_count)
+            return response
+
+        # ── Step 2: Generate SQL from natural language ──
+        gen_result = generate_sql(
+            question=request.question,
+            schema_extractor=_schema_extractor,
+            llm_client=_llm_client,
+            provider=request.provider,
+            model=request.model,
+        )
+
+        # ── Step 3: Check for ambiguity ──
+        if gen_result.clarification_needed:
+            try:
+                clarification = resolve_ambiguity(
+                    question=request.question,
+                    schema_extractor=_schema_extractor,
+                    llm_client=_llm_client,
+                    provider=request.provider,
+                    model=request.model,
+                )
+                response.clarification_needed = True
+                response.clarification_options = [
+                    ClarificationOptionResponse(description=opt.description, example_sql=opt.example_sql)
+                    for opt in clarification.options
+                ]
+                _save_history(query_id, session_id, request.question, None, None, None, 0,
+                              "clarification", [], None, request.provider, request.model)
+                return response
+            except Exception as e:
+                logger.warning(f"Ambiguity resolution failed: {e}. Proceeding with generated SQL.")
+
+        response.sql = gen_result.sql
+        response.explanation = gen_result.explanation
+
+        # ── Step 4: Run guardrails ──
+        gr = _guardrails.check(gen_result.sql)
+        response.guardrail = GuardrailResponse(**gr.to_dict())
+
+        if not gr.passed:
+            response.guardrail_blocked = True
+            _save_history(query_id, session_id, request.question, gen_result.sql, gen_result.explanation,
+                          None, 0, "blocked", gr.warnings, gr.blocked_reason, request.provider, request.model)
+            return response
+
+        # ── Step 5: Execute query ──
+        exec_result = execute_query(gr.modified_sql or gen_result.sql)
+
+        if exec_result.error:
+            response.error = exec_result.error
+            _save_history(query_id, session_id, request.question, gen_result.sql, gen_result.explanation,
+                          None, 0, "error", gr.warnings, None, request.provider, request.model)
+            return response
+
+        response.results = exec_result.rows
+        response.columns = exec_result.columns
+        response.row_count = exec_result.row_count
+        response.execution_time_ms = exec_result.execution_time_ms
+        response.guardrail.warnings = gr.warnings
+
+        # ── Step 6: Validation & confidence scoring ──
+        syntax_valid, _ = validate_sql_syntax(gen_result.sql)
+
+        # Back-translation
+        bt_score = back_translate_check(
+            request.question, gen_result.sql, _llm_client,
+            provider=request.provider, model=request.model,
+        )
+
+        # Sanity check
+        sanity = sanity_check(
+            request.question, gen_result.sql, exec_result, _schema_extractor, _llm_client,
+            provider=request.provider, model=request.model,
+        )
+
+        # Multi-query validation (optional)
+        mq_result = None
+        if request.enable_multi_query:
+            mq_result = multi_query_validation(
+                request.question, gen_result.sql, _schema_extractor, _llm_client,
+                provider=request.provider, model=request.model,
+            )
+
+        # Compute final confidence
+        confidence = compute_confidence(
+            syntax_valid=syntax_valid,
+            generation_confidence=gen_result.confidence_raw,
+            back_translation_score=bt_score,
+            sanity_result=sanity,
+            multi_query_result=mq_result,
+        )
+
+        response.confidence = ConfidenceResponse(
+            overall=confidence.overall,
+            breakdown=ConfidenceBreakdownResponse(**confidence.breakdown.model_dump()),
+            flags=confidence.flags,
+        )
+
+        # ── Step 7: Save to history ──
+        _save_history(
+            query_id, session_id, request.question, gen_result.sql, gen_result.explanation,
+            confidence.overall, exec_result.execution_time_ms, "success",
+            gr.warnings, None, request.provider, request.model, exec_result.row_count,
+            confidence.breakdown.model_dump(),
+        )
+
+    except Exception as e:
+        logger.error(f"Query processing error: {e}", exc_info=True)
+        response.error = f"Processing error: {str(e)}"
+
+    return response
+
+
+def _save_history(
+    query_id: str, session_id: str, question: str, sql: Optional[str],
+    explanation: Optional[str], confidence: Optional[float], execution_time_ms: float,
+    status: str, warnings: list = None, blocked_reason: str = None,
+    provider: str = None, model: str = None, row_count: int = None,
+    confidence_breakdown: dict = None,
+) -> None:
+    """Save a query to the history table."""
+    import json
+    try:
+        with get_app_session() as session:
+            session.execute(
+                text("""
+                    INSERT INTO query_history
+                    (id, session_id, question, sql_query, explanation, confidence_score,
+                     confidence_breakdown, execution_time_ms, row_count, status,
+                     guardrail_warnings, blocked_reason, provider, model)
+                    VALUES (:id, :sid, :q, :sql, :exp, :conf, :cb, :et, :rc, :st, :gw, :br, :p, :m)
+                """),
+                {
+                    "id": query_id, "sid": session_id, "q": question, "sql": sql,
+                    "exp": explanation, "conf": confidence,
+                    "cb": json.dumps(confidence_breakdown) if confidence_breakdown else None,
+                    "et": int(execution_time_ms), "rc": row_count, "st": status,
+                    "gw": json.dumps(warnings or []), "br": blocked_reason,
+                    "p": provider, "m": model,
+                },
+            )
+    except Exception as e:
+        logger.error(f"Failed to save query history: {e}")
