@@ -14,6 +14,7 @@ export async function postQuery(params: {
   model?: string | null;
   enable_multi_query?: boolean;
   sql_override?: string | null;
+  connection_id?: string;
   sessionId?: string;
 }): Promise<QueryResponse> {
   const res = await fetch(`${API_URL}/v1/query`, {
@@ -28,6 +29,7 @@ export async function postQuery(params: {
       model: params.model || undefined,
       enable_multi_query: params.enable_multi_query || false,
       sql_override: params.sql_override || undefined,
+      connection_id: params.connection_id || undefined,
     }),
   });
   if (!res.ok) throw new Error(`API error: ${res.status}`);
@@ -180,4 +182,107 @@ export interface HealthResponse {
     free_models: string[];
     description: string;
   }[];
+}
+
+
+// ── Connection Types ──
+
+export interface ConnectionInfo {
+  id: string;
+  name: string;
+  host: string;
+  port: number;
+  database: string;
+  username: string;
+  is_default: boolean;
+  status: 'connected' | 'failed' | 'untested';
+  last_tested: string | null;
+  created_at: string | null;
+}
+
+export interface ConnectionListResponse {
+  connections: ConnectionInfo[];
+  total: number;
+}
+
+export interface ConnectionTestResponse {
+  success: boolean;
+  message: string;
+  response_time_ms: number;
+  status: string;
+}
+
+// ── Connection API Functions ──
+
+/** POST /v1/connections — Create a new database connection */
+export async function createConnection(params: {
+  name: string;
+  host: string;
+  port: number;
+  database: string;
+  username: string;
+  password: string;
+  is_default?: boolean;
+  sessionId?: string;
+}): Promise<ConnectionInfo> {
+  const res = await fetch(`${API_URL}/v1/connections`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      ...(params.sessionId ? { 'X-Session-ID': params.sessionId } : {}),
+    },
+    body: JSON.stringify({
+      name: params.name,
+      host: params.host,
+      port: params.port,
+      database: params.database,
+      username: params.username,
+      password: params.password,
+      is_default: params.is_default || false,
+    }),
+  });
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({}));
+    throw new Error(body.detail || `API error: ${res.status}`);
+  }
+  return res.json();
+}
+
+/** GET /v1/connections — List all saved connections */
+export async function getConnections(params?: {
+  sessionId?: string;
+}): Promise<ConnectionListResponse> {
+  const res = await fetch(`${API_URL}/v1/connections`, {
+    headers: params?.sessionId ? { 'X-Session-ID': params.sessionId } : {},
+  });
+  if (!res.ok) throw new Error(`API error: ${res.status}`);
+  return res.json();
+}
+
+/** DELETE /v1/connections/{id} — Delete a connection */
+export async function deleteConnection(id: string, sessionId?: string): Promise<void> {
+  const res = await fetch(`${API_URL}/v1/connections/${id}`, {
+    method: 'DELETE',
+    headers: sessionId ? { 'X-Session-ID': sessionId } : {},
+  });
+  if (!res.ok) throw new Error(`API error: ${res.status}`);
+}
+
+/** POST /v1/connections/{id}/test — Test a connection */
+export async function testConnection(id: string, sessionId?: string): Promise<ConnectionTestResponse> {
+  const res = await fetch(`${API_URL}/v1/connections/${id}/test`, {
+    method: 'POST',
+    headers: sessionId ? { 'X-Session-ID': sessionId } : {},
+  });
+  if (!res.ok) throw new Error(`API error: ${res.status}`);
+  return res.json();
+}
+
+/** POST /v1/connections/{id}/set-default — Set a connection as default */
+export async function setDefaultConnection(id: string, sessionId?: string): Promise<void> {
+  const res = await fetch(`${API_URL}/v1/connections/${id}/set-default`, {
+    method: 'POST',
+    headers: sessionId ? { 'X-Session-ID': sessionId } : {},
+  });
+  if (!res.ok) throw new Error(`API error: ${res.status}`);
 }

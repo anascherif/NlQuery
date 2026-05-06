@@ -120,6 +120,86 @@ def execute_query(sql: str, timeout_seconds: Optional[int] = None) -> ExecutionR
     return result
 
 
+def execute_query_with_engine(sql: str, engine, timeout_seconds: Optional[int] = None) -> ExecutionResult:
+    """
+    Execute a SQL query using a dynamically-provided engine.
+
+    Used for user-defined database connections. Applies the same
+    safety measures (timeout, serialization) but uses a custom engine.
+
+    Args:
+        sql: The SQL query to execute.
+        engine: SQLAlchemy Engine for the target database.
+        timeout_seconds: Query timeout override.
+
+    Returns:
+        ExecutionResult with rows, columns, timing, and EXPLAIN plan.
+    """
+    timeout = timeout_seconds or settings.query_timeout_seconds
+    result = ExecutionResult()
+
+    try:
+        with engine.connect() as conn:
+            # Set query timeout
+            try:
+                conn.execute(text(f"SET SESSION MAX_EXECUTION_TIME = {timeout * 1000}"))
+            except Exception:
+                pass  # Not all MySQL versions support this
+
+            # Capture EXPLAIN plan
+            try:
+                explain_result = conn.execute(text(f"EXPLAIN {sql}"))
+                rows = explain_result.fetchall()
+                columns = list(explain_result.keys())
+                lines = [" | ".join(columns)]
+                lines.append("-" * len(lines[0]))
+                for row in rows:
+                    lines.append(" | ".join(str(v) for v in row))
+                result.explain_plan = "\n".join(lines)
+            except Exception:
+                pass
+
+            # Execute query
+            start_time = time.time()
+            query_result = conn.execute(text(sql))
+            elapsed_ms = (time.time() - start_time) * 1000
+            result.execution_time_ms = elapsed_ms
+
+            if query_result.keys():
+                result.columns = list(query_result.keys())
+
+            raw_rows = query_result.fetchall()
+            result.rows = [dict(zip(result.columns, row)) for row in raw_rows]
+            result.row_count = len(result.rows)
+
+            if result.row_count == settings.max_rows:
+                result.truncated = True
+
+            result.rows = _serialize_rows(result.rows)
+
+            logger.info(
+                f"Dynamic query executed: {result.row_count} rows in {result.execution_time_ms:.0f}ms"
+            )
+
+    except OperationalError as e:
+        error_msg = str(e.orig) if hasattr(e, 'orig') else str(e)
+        if "MAX_EXECUTION_TIME" in error_msg or "timed out" in error_msg.lower():
+            result.error = f"Query timed out after {timeout} seconds."
+        else:
+            result.error = _friendly_error(error_msg)
+        logger.error(f"Dynamic query error: {result.error}")
+
+    except ProgrammingError as e:
+        error_msg = str(e.orig) if hasattr(e, 'orig') else str(e)
+        result.error = _friendly_error(error_msg)
+
+    except Exception as e:
+        result.error = f"Unexpected error: {str(e)}"
+        logger.error(f"Unexpected dynamic query error: {e}", exc_info=True)
+
+    return result
+
+
 def _get_explain_plan(session: Any, sql: str) -> Optional[str]:
     """
     Capture the EXPLAIN output for a query.

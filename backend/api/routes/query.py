@@ -19,10 +19,12 @@ from api.models import (
 )
 from database.connection import get_app_session, app_engine
 from database.schema_extractor import SchemaExtractor
+from database.connection_manager import create_dynamic_engine
+from database.encryption import decrypt_password
 from llm.client import LLMClient
 from sql.generator import generate_sql, resolve_ambiguity, validate_sql_syntax
 from sql.guardrails import SQLGuardrails
-from sql.executor import execute_query
+from sql.executor import execute_query, execute_query_with_engine
 from sql.validator import (
     back_translate_check, sanity_check, multi_query_validation, compute_confidence
 )
@@ -57,6 +59,14 @@ async def process_query(
     session_id = x_session_id or str(uuid.uuid4())
     response = QueryResponse(query_id=query_id, provider=request.provider, model=request.model)
 
+    # Resolve dynamic connection if specified
+    dynamic_engine = None
+    schema_extractor = _schema_extractor
+    if request.connection_id:
+        dynamic_engine = _resolve_connection(request.connection_id, session_id)
+        if dynamic_engine:
+            schema_extractor = SchemaExtractor(dynamic_engine)
+
     try:
         # ── Step 1: Handle SQL override (user manually editing SQL) ──
         if request.sql_override:
@@ -74,7 +84,10 @@ async def process_query(
                               gr.warnings, gr.blocked_reason, request.provider, request.model)
                 return response
 
-            exec_result = execute_query(gr.modified_sql or sql)
+            if dynamic_engine:
+                exec_result = execute_query_with_engine(gr.modified_sql or sql, dynamic_engine)
+            else:
+                exec_result = execute_query(gr.modified_sql or sql)
             if exec_result.error:
                 response.error = exec_result.error
                 _save_history(query_id, session_id, request.question, sql, None, 0, 0, "error",
@@ -94,7 +107,7 @@ async def process_query(
         # ── Step 2: Generate SQL from natural language ──
         gen_result = generate_sql(
             question=request.question,
-            schema_extractor=_schema_extractor,
+            schema_extractor=schema_extractor,
             llm_client=_llm_client,
             provider=request.provider,
             model=request.model,
@@ -105,7 +118,7 @@ async def process_query(
             try:
                 clarification = resolve_ambiguity(
                     question=request.question,
-                    schema_extractor=_schema_extractor,
+                    schema_extractor=schema_extractor,
                     llm_client=_llm_client,
                     provider=request.provider,
                     model=request.model,
@@ -135,7 +148,10 @@ async def process_query(
             return response
 
         # ── Step 5: Execute query ──
-        exec_result = execute_query(gr.modified_sql or gen_result.sql)
+        if dynamic_engine:
+            exec_result = execute_query_with_engine(gr.modified_sql or gen_result.sql, dynamic_engine)
+        else:
+            exec_result = execute_query(gr.modified_sql or gen_result.sql)
 
         if exec_result.error:
             response.error = exec_result.error
@@ -160,7 +176,7 @@ async def process_query(
 
         # Sanity check
         sanity = sanity_check(
-            request.question, gen_result.sql, exec_result, _schema_extractor, _llm_client,
+            request.question, gen_result.sql, exec_result, schema_extractor, _llm_client,
             provider=request.provider, model=request.model,
         )
 
@@ -168,7 +184,7 @@ async def process_query(
         mq_result = None
         if request.enable_multi_query:
             mq_result = multi_query_validation(
-                request.question, gen_result.sql, _schema_extractor, _llm_client,
+                request.question, gen_result.sql, schema_extractor, _llm_client,
                 provider=request.provider, model=request.model,
             )
 
@@ -200,6 +216,34 @@ async def process_query(
         response.error = f"Processing error: {str(e)}"
 
     return response
+
+
+def _resolve_connection(connection_id: str, session_id: str):
+    """
+    Resolve a connection_id to a SQLAlchemy engine.
+    Returns None if the connection is not found or cannot be resolved.
+    """
+    try:
+        with get_app_session() as session:
+            result = session.execute(
+                text("""
+                    SELECT host, port, db_name, username, encrypted_password
+                    FROM database_connections
+                    WHERE id = :id AND session_id = :sid
+                """),
+                {"id": connection_id, "sid": session_id},
+            )
+            row = result.fetchone()
+            if not row:
+                logger.warning(f"Connection {connection_id} not found for session {session_id}")
+                return None
+
+        host, port, database, username, encrypted_pw = row
+        password = decrypt_password(encrypted_pw)
+        return create_dynamic_engine(host, port, database, username, password)
+    except Exception as e:
+        logger.error(f"Failed to resolve connection {connection_id}: {e}")
+        return None
 
 
 def _save_history(

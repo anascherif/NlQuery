@@ -189,7 +189,7 @@ class SchemaExtractor:
         table_names = inspector.get_table_names()
 
         # Skip system tables
-        skip_tables = {"query_history", "query_feedback", "guardrail_log", "few_shot_candidates"}
+        skip_tables = {"query_history", "query_feedback", "guardrail_log", "few_shot_candidates", "database_connections"}
 
         for table_name in table_names:
             if table_name in skip_tables:

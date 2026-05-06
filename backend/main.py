@@ -16,7 +16,7 @@ from fastapi.responses import JSONResponse
 from config import settings
 from database.connection import check_database_health, init_system_tables, app_engine
 from api.models import HealthResponse
-from api.routes import query, schema, history, feedback
+from api.routes import query, schema, history, feedback, connections
 from llm.providers import get_available_providers
 
 # Configure logging
@@ -100,6 +100,7 @@ app.include_router(query.router, prefix="/v1", tags=["Query"])
 app.include_router(schema.router, prefix="/v1", tags=["Schema"])
 app.include_router(history.router, prefix="/v1", tags=["History"])
 app.include_router(feedback.router, prefix="/v1", tags=["Feedback"])
+app.include_router(connections.router, prefix="/v1", tags=["Connections"])
 
 
 @app.get("/health", response_model=HealthResponse, tags=["Health"])

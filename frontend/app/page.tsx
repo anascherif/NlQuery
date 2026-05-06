@@ -12,10 +12,11 @@ import { QueryExplanationV2 } from '@/components/query-explanation-v2';
 import { HeroBackground, HeroContent } from '@/components/hero-background';
 import { AppState, QueryHistory, ConfidenceScore, QueryResult, GuardrailStatus, SchemaTable } from '@/lib/types';
 import {
-  postQuery, getSchema, getHistory, postFeedback,
-  QueryResponse, SchemaResponse, HistoryResponse,
+  postQuery, getSchema, getHistory, postFeedback, getConnections,
+  QueryResponse, SchemaResponse, HistoryResponse, ConnectionInfo,
 } from '@/lib/api';
-import { Loader2, Zap, Shield, ThumbsUp, ThumbsDown, AlertTriangle, HelpCircle } from 'lucide-react';
+import { ConnectionManager, ConnectionSelector } from '@/components/connection-manager';
+import { Loader2, Zap, Shield, ThumbsUp, ThumbsDown, AlertTriangle, HelpCircle, Database } from 'lucide-react';
 
 /** Generate a stable session ID per browser tab */
 function getSessionId(): string {
@@ -44,6 +45,11 @@ export default function Home() {
   const [errorMsg, setErrorMsg] = useState<string>('');
   const [clarificationOptions, setClarificationOptions] = useState<{ description: string; example_sql: string }[]>([]);
   const [currentQuestion, setCurrentQuestion] = useState('');
+
+  // Connection state
+  const [showConnections, setShowConnections] = useState(false);
+  const [connections, setConnections] = useState<ConnectionInfo[]>([]);
+  const [selectedConnectionId, setSelectedConnectionId] = useState<string | null>(null);
 
   // Provider/model state
   const [provider, setProvider] = useState<string>('openrouter');
@@ -78,6 +84,18 @@ export default function Home() {
 
     // Load history on mount
     refreshHistory();
+
+    // Load connections on mount
+    refreshConnections();
+  }, []);
+
+  const refreshConnections = useCallback(async () => {
+    try {
+      const data = await getConnections({ sessionId: sessionId.current });
+      setConnections(data.connections);
+    } catch (err) {
+      console.error('Failed to load connections:', err);
+    }
   }, []);
 
   const refreshHistory = useCallback(() => {
@@ -108,6 +126,7 @@ export default function Home() {
         provider,
         model,
         sessionId: sessionId.current,
+        connection_id: selectedConnectionId || undefined,
       });
 
       setQueryId(response.query_id);
@@ -174,7 +193,7 @@ export default function Home() {
       setErrorMsg(err.message || 'Failed to connect to the API');
       setState('error');
     }
-  }, [provider, model, refreshHistory]);
+  }, [provider, model, selectedConnectionId, refreshHistory]);
 
   const handleSqlOverride = useCallback(async (editedSql: string) => {
     setState('loading');
@@ -267,15 +286,42 @@ export default function Home() {
                     Natural Language to SQL with AI Confidence &amp; Guardrails
                   </p>
                 </div>
-                <div className="flex items-center gap-2 px-3 py-1.5 bg-emerald-500/10 border border-emerald-500/30 rounded-full">
-                  <Shield size={14} className="text-emerald-400" />
-                  <span className="text-xs font-medium text-emerald-300">Guardrails Active</span>
+                <div className="flex items-center gap-3">
+                  <button
+                    onClick={() => setShowConnections(true)}
+                    className="flex items-center gap-2 px-3 py-1.5 bg-white/5 hover:bg-white/10 border border-white/10 hover:border-cyan-500/30 rounded-full transition-all"
+                    id="connections-btn"
+                  >
+                    <Database size={14} className="text-cyan-400" />
+                    <span className="text-xs font-medium text-muted-foreground">Connections</span>
+                    {connections.length > 0 && (
+                      <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-cyan-500/10 text-cyan-400 font-semibold">
+                        {connections.length}
+                      </span>
+                    )}
+                  </button>
+                  <div className="flex items-center gap-2 px-3 py-1.5 bg-emerald-500/10 border border-emerald-500/30 rounded-full">
+                    <Shield size={14} className="text-emerald-400" />
+                    <span className="text-xs font-medium text-emerald-300">Guardrails Active</span>
+                  </div>
                 </div>
               </div>
 
               {/* Persistent query input in header */}
-              <div className="mt-4">
-                <QueryInputV2 onSubmit={handleQuery} disabled={state === 'loading'} />
+              <div className="mt-4 flex gap-3 items-start">
+                <div className="flex-1">
+                  <QueryInputV2 onSubmit={handleQuery} disabled={state === 'loading'} />
+                </div>
+                {connections.length > 0 && (
+                  <div className="pt-[42px]">
+                    <ConnectionSelector
+                      connections={connections}
+                      selectedId={selectedConnectionId}
+                      onChange={setSelectedConnectionId}
+                      loading={state === 'loading'}
+                    />
+                  </div>
+                )}
               </div>
             </div>
           </header>
@@ -300,6 +346,31 @@ export default function Home() {
                     optimized SQL with confidence scoring and safety guardrails.
                   </p>
                 </div>
+
+                {/* Connection controls in initial state */}
+                <div className="flex items-center gap-3 mb-4 flex-wrap">
+                  <button
+                    onClick={() => setShowConnections(true)}
+                    className="flex items-center gap-2 px-3 py-1.5 bg-white/5 hover:bg-white/10 border border-white/10 hover:border-cyan-500/30 rounded-full transition-all"
+                    id="connections-btn-initial"
+                  >
+                    <Database size={14} className="text-cyan-400" />
+                    <span className="text-xs font-medium text-muted-foreground">Connections</span>
+                    {connections.length > 0 && (
+                      <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-cyan-500/10 text-cyan-400 font-semibold">
+                        {connections.length}
+                      </span>
+                    )}
+                  </button>
+                  {connections.length > 0 && (
+                    <ConnectionSelector
+                      connections={connections}
+                      selectedId={selectedConnectionId}
+                      onChange={setSelectedConnectionId}
+                    />
+                  )}
+                </div>
+
                 <QueryInputV2 onSubmit={handleQuery} disabled={false} />
               </div>
 
@@ -513,6 +584,14 @@ export default function Home() {
           )}
         </main>
       </div>
+
+      {/* Connection Manager Modal */}
+      <ConnectionManager
+        isOpen={showConnections}
+        onClose={() => setShowConnections(false)}
+        sessionId={sessionId.current}
+        onConnectionsChanged={refreshConnections}
+      />
     </div>
   );
 }

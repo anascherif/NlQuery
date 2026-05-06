@@ -17,6 +17,7 @@ class QueryRequest(BaseModel):
     model: Optional[str] = Field(default=None, description="LLM model override")
     enable_multi_query: bool = Field(default=False, description="Enable multi-query validation")
     sql_override: Optional[str] = Field(default=None, description="Manual SQL to execute instead of generating")
+    connection_id: Optional[str] = Field(default=None, description="Database connection ID to use")
 
 
 class FeedbackRequest(BaseModel):
@@ -140,3 +141,44 @@ class ProviderInfo(BaseModel):
     default_model: str
     free_models: list[str] = Field(default_factory=list)
     description: str = ""
+
+
+# ── Connection Models ──────────────────
+
+class ConnectionCreateRequest(BaseModel):
+    """Request body for POST /v1/connections."""
+    name: str = Field(description="Friendly connection name (e.g., 'Production DB')")
+    host: str = Field(description="Database host")
+    port: int = Field(default=3306, description="Database port")
+    database: str = Field(description="Database name")
+    username: str = Field(description="Database username")
+    password: str = Field(description="Database password")
+    is_default: bool = Field(default=False, description="Set as default connection")
+
+
+class ConnectionResponse(BaseModel):
+    """Single database connection in API responses."""
+    id: str
+    name: str
+    host: str
+    port: int
+    database: str
+    username: str
+    is_default: bool = False
+    status: str = "untested"  # connected | failed | untested
+    last_tested: Optional[str] = None
+    created_at: Optional[str] = None
+
+
+class ConnectionListResponse(BaseModel):
+    """Response body for GET /v1/connections."""
+    connections: list[ConnectionResponse] = Field(default_factory=list)
+    total: int = 0
+
+
+class ConnectionTestResponse(BaseModel):
+    """Response body for POST /v1/connections/{id}/test."""
+    success: bool
+    message: str
+    response_time_ms: float = 0
+    status: str = "untested"

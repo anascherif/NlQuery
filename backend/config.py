@@ -5,9 +5,20 @@ Centralized configuration using pydantic-settings. All values are loaded
 from environment variables or .env file. Zero hardcoded credentials.
 """
 
+from pathlib import Path
+
 from pydantic_settings import BaseSettings
 from pydantic import Field
 from typing import Optional
+
+
+def _find_env_file() -> str:
+    """Locate .env in current dir or parent dir (project root)."""
+    for candidate in [Path(".env"), Path("../.env")]:
+        resolved = candidate.resolve()
+        if resolved.exists():
+            return str(resolved)
+    return ".env"
 
 
 class Settings(BaseSettings):

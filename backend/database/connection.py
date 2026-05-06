@@ -176,6 +176,25 @@ def init_system_tables(engine: Engine) -> None:
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
         """,
+        """
+        CREATE TABLE IF NOT EXISTS database_connections (
+            id VARCHAR(36) PRIMARY KEY,
+            session_id VARCHAR(36) NOT NULL,
+            name VARCHAR(255) NOT NULL,
+            host VARCHAR(255) NOT NULL,
+            port INT NOT NULL DEFAULT 3306,
+            db_name VARCHAR(255) NOT NULL,
+            username VARCHAR(255) NOT NULL,
+            encrypted_password TEXT NOT NULL,
+            is_default BOOLEAN DEFAULT FALSE,
+            status ENUM('connected', 'failed', 'untested') DEFAULT 'untested',
+            last_tested TIMESTAMP NULL,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+            INDEX idx_session_id (session_id),
+            INDEX idx_is_default (session_id, is_default)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+        """,
     ]
 
     with engine.connect() as conn:
