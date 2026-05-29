@@ -9,7 +9,10 @@ import { SchemaExplorerV2 } from '@/components/schema-explorer-v2';
 import { QueryHistoryPanelV2 } from '@/components/query-history-v2';
 import { GuardrailStatusV2 } from '@/components/guardrail-status-v2';
 import { QueryExplanationV2 } from '@/components/query-explanation-v2';
-import { HeroBackground, HeroContent } from '@/components/hero-background';
+import { CyberBackground } from '@/components/cyber-background';
+import { ScrollProgress } from '@/components/scroll-progress';
+import { ScrollReveal } from '@/components/scroll-reveal';
+import { LandingHero } from '@/components/landing-hero';
 import { AppState, QueryHistory, ConfidenceScore, QueryResult, GuardrailStatus, SchemaTable } from '@/lib/types';
 import {
   postQuery, getSchema, getHistory, postFeedback, getConnections,
@@ -264,12 +267,10 @@ export default function Home() {
   if (!mounted) return null;
 
   return (
-    <div className="min-h-screen animated-bg relative overflow-hidden">
-      {/* Animated background blobs */}
-      <div className="fixed inset-0 opacity-30 pointer-events-none">
-        <div className="absolute top-20 left-10 w-72 h-72 bg-cyan-500/20 rounded-full mix-blend-screen filter blur-3xl" />
-        <div className="absolute bottom-40 right-10 w-96 h-96 bg-purple-500/20 rounded-full mix-blend-screen filter blur-3xl" />
-      </div>
+    <div className="min-h-screen relative overflow-hidden">
+      {/* Animated cyber background + scroll progress */}
+      <CyberBackground />
+      <ScrollProgress />
 
       {/* Content */}
       <div className="relative z-10">
@@ -333,7 +334,9 @@ export default function Home() {
           {/* ── INITIAL STATE ── */}
           {state === 'initial' && (
             <div className="space-y-8">
-              <div className="glass-panel p-8 sm:p-10 animate-fade-in-up">
+              <LandingHero />
+              <ScrollReveal>
+              <div className="glass-panel p-8 sm:p-10">
                 <div className="mb-6">
                   <div className="flex items-center gap-2 mb-3">
                     <Zap size={20} className="text-cyan-400" />
@@ -373,14 +376,15 @@ export default function Home() {
 
                 <QueryInputV2 onSubmit={handleQuery} disabled={false} />
               </div>
+              </ScrollReveal>
 
               <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-                <div className="lg:col-span-1 animate-fade-in-up" style={{ animationDelay: '100ms' }}>
+                <ScrollReveal direction="right" className="lg:col-span-1">
                   <SchemaExplorerV2 schema={schema} />
-                </div>
-                <div className="lg:col-span-2 space-y-6">
+                </ScrollReveal>
+                <ScrollReveal direction="left" delay={0.1} className="lg:col-span-2 space-y-6">
                   <QueryHistoryPanelV2 history={history} onSelect={handleHistorySelect} onDelete={handleHistoryDelete} />
-                  <div className="glass-panel p-6 animate-fade-in-up" style={{ animationDelay: '200ms' }}>
+                  <div className="glass-panel p-6">
                     <h4 className="text-sm font-semibold text-foreground mb-4">Example queries:</h4>
                     <ul className="space-y-3">
                       {[
@@ -401,7 +405,7 @@ export default function Home() {
                       ))}
                     </ul>
                   </div>
-                </div>
+                </ScrollReveal>
               </div>
             </div>
           )}
@@ -458,9 +462,9 @@ export default function Home() {
                   <QueryExplanationV2 explanation={explanation} />
                 </div>
                 {results && (
-                  <div className="animate-fade-in-up" style={{ animationDelay: '250ms' }}>
+                  <ScrollReveal>
                     <ResultsTableV2 result={results} />
-                  </div>
+                  </ScrollReveal>
                 )}
               </div>
 
