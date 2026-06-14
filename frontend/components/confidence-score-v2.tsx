@@ -10,10 +10,10 @@ interface ConfidenceScoreDisplayProps {
 
 export function ConfidenceScoreDisplayV2({ score }: ConfidenceScoreDisplayProps) {
   const metrics = [
-    { label: 'SQL Syntax', value: score.sqlSyntax, icon: '📝' },
-    { label: 'Semantic Match', value: score.semanticMatch, icon: '🎯' },
-    { label: 'Result Sanity', value: score.resultSanity, icon: '✓' },
-    { label: 'Multi-Query', value: score.multiQuery, icon: '🔄' },
+    { label: 'Valid SQL', value: score.sqlSyntax, icon: '📝', tip: 'SQL syntax is valid and parseable' },
+    { label: 'Matches Your Question', value: score.semanticMatch, icon: '🎯', tip: 'SQL actually answers what you asked' },
+    { label: 'Results Look Right', value: score.resultSanity, icon: '✓', tip: 'Returned data is plausible' },
+    { label: 'Cross-Check Passed', value: score.multiQuery, icon: '🔄', tip: 'An alternative query agreed' },
   ];
 
   const getMetricColor = (value: number) => {
@@ -63,7 +63,10 @@ export function ConfidenceScoreDisplayV2({ score }: ConfidenceScoreDisplayProps)
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2">
                 <span className="text-lg">{metric.icon}</span>
-                <span className="text-sm text-muted-foreground">{metric.label}</span>
+                <div className="flex flex-col">
+                  <span className="text-sm text-foreground">{metric.label}</span>
+                  <span className="text-[11px] text-muted-foreground/60">{metric.tip}</span>
+                </div>
               </div>
               <span className={`text-sm font-semibold ${getMetricColor(metric.value)}`}>{metric.value}%</span>
             </div>
