@@ -213,7 +213,7 @@ async def process_query(
 
     except Exception as e:
         logger.error(f"Query processing error: {e}", exc_info=True)
-        response.error = f"Processing error: {str(e)}"
+        response.error = _translate_error(e)
 
     return response
 
@@ -276,3 +276,37 @@ def _save_history(
             )
     except Exception as e:
         logger.error(f"Failed to save query history: {e}")
+
+
+def _translate_error(e: Exception) -> str:
+    error_str = str(e)
+
+    if "402" in error_str or "Insufficient Balance" in error_str:
+        return (
+            "The LLM provider account has insufficient credits. "
+            "Please add credits to your provider account or try a different provider."
+        )
+
+    if "401" in error_str or "Unauthorized" in error_str or "Authentication" in error_str:
+        return (
+            "The API key for the LLM provider is invalid. "
+            "Please check your API key and try again."
+        )
+
+    if "403" in error_str or "Forbidden" in error_str:
+        return (
+            "Access denied by the LLM provider. "
+            "Your API key may not have permission to use this model."
+        )
+
+    if "429" in error_str or "Rate limit" in error_str:
+        return (
+            "Too many requests. Please wait a moment and try again."
+        )
+
+    if "timeout" in error_str.lower() or "timed out" in error_str.lower():
+        return (
+            "The request timed out. Please check your internet connection and try again."
+        )
+
+    return "An unexpected error occurred. Please try again."
