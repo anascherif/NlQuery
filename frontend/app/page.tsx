@@ -573,12 +573,21 @@ export default function Home() {
           {state === 'error' && (
             <div className="space-y-6">
               <div className="glass-panel border-l-4 border-l-red-500 bg-red-500/5 p-8 animate-fade-in-up">
-                <div className="flex items-start gap-4">
-                  <AlertTriangle size={24} className="text-red-400 mt-1" />
-                  <div>
-                    <h2 className="text-xl font-bold text-red-400 mb-2">Error</h2>
-                    <p className="text-muted-foreground mb-4">{errorMsg}</p>
-                    <button onClick={() => setState('initial')} className="px-6 py-2 bg-cyan-500 hover:bg-cyan-400 text-background font-semibold rounded-lg transition-all">
+                <div className="flex items-start gap-5">
+                  <div className="shrink-0 w-10 h-10 rounded-full bg-red-500/10 flex items-center justify-center">
+                    <AlertTriangle size={20} className="text-red-400" />
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <h2 className="text-lg font-bold text-red-400 mb-2">
+                      Something went wrong
+                    </h2>
+                    <p className="text-sm text-muted-foreground/90 leading-relaxed mb-6">
+                      {errorMsg}
+                    </p>
+                    <button
+                      onClick={() => setState('initial')}
+                      className="inline-flex items-center gap-2 px-5 py-2.5 bg-red-500/10 hover:bg-red-500/20 border border-red-500/30 text-red-300 hover:text-red-200 font-medium rounded-lg transition-all text-sm"
+                    >
                       Try Again
                     </button>
                   </div>
