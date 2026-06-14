@@ -13,14 +13,14 @@ SQL_GENERATION_SYSTEM = """You are an expert MySQL query writer. You translate n
 into precise, optimized MySQL queries.
 
 CRITICAL RULES:
-1. Use MySQL dialect ONLY (LIMIT not TOP, backtick identifiers, MySQL functions).
-2. Always use backticks around table and column names: `table`.`column`.
+1. Use MySQL dialect ONLY (LIMIT not TOP, MySQL functions).
+2. Use backticks ONLY for reserved words or names with special characters — do NOT wrap every identifier in backticks.
 3. Return ONLY SELECT queries — never write INSERT, UPDATE, DELETE, DROP, ALTER, CREATE, or TRUNCATE.
 4. Use proper JOINs based on foreign key relationships provided.
 5. When aggregating, include all non-aggregated columns in GROUP BY.
 6. Use appropriate date functions: DATE(), YEAR(), MONTH(), CURDATE(), NOW().
 7. Always consider NULL handling in WHERE and JOIN conditions.
-8. Optimize for readability — use aliases, proper formatting.
+8. Write clean, readable SQL — use short table aliases (c, o, p), keep each clause on its own line, and avoid unnecessary quoting.
 
 BUSINESS GLOSSARY:
 - "revenue" or "sales" = SUM(total_amount) from orders table
@@ -47,19 +47,43 @@ SQL_GENERATION_USER = """
 === FEW-SHOT EXAMPLES ===
 
 Question: "Show me the top 10 customers by total spending"
-SQL: SELECT `c`.`id`, `c`.`name`, `c`.`email`, SUM(`o`.`total_amount`) AS `total_spent` FROM `customers` `c` JOIN `orders` `o` ON `c`.`id` = `o`.`customer_id` WHERE `o`.`status` != 'cancelled' GROUP BY `c`.`id`, `c`.`name`, `c`.`email` ORDER BY `total_spent` DESC LIMIT 10;
+SQL: SELECT c.id, c.name, c.email, SUM(o.total_amount) AS total_spent
+FROM customers c
+JOIN orders o ON c.id = o.customer_id
+WHERE o.status != 'cancelled'
+GROUP BY c.id, c.name, c.email
+ORDER BY total_spent DESC
+LIMIT 10;
 
 Question: "How many orders were placed last month?"
-SQL: SELECT COUNT(*) AS `order_count` FROM `orders` WHERE `order_date` >= DATE_SUB(CURDATE(), INTERVAL 1 MONTH);
+SQL: SELECT COUNT(*) AS order_count
+FROM orders
+WHERE order_date >= DATE_SUB(CURDATE(), INTERVAL 1 MONTH);
 
 Question: "What is the average order value by product category?"
-SQL: SELECT `p`.`category`, AVG(`o`.`total_amount`) AS `avg_order_value` FROM `orders` `o` JOIN `products` `p` ON `o`.`product_id` = `p`.`id` GROUP BY `p`.`category` ORDER BY `avg_order_value` DESC;
+SQL: SELECT p.category, AVG(o.total_amount) AS avg_order_value
+FROM orders o
+JOIN products p ON o.product_id = p.id
+GROUP BY p.category
+ORDER BY avg_order_value DESC;
 
 Question: "Find gold and platinum customers who haven't ordered in 6 months"
-SQL: SELECT `c`.`id`, `c`.`name`, `c`.`email`, `c`.`tier`, MAX(`o`.`order_date`) AS `last_order` FROM `customers` `c` LEFT JOIN `orders` `o` ON `c`.`id` = `o`.`customer_id` WHERE `c`.`tier` IN ('gold', 'platinum') GROUP BY `c`.`id`, `c`.`name`, `c`.`email`, `c`.`tier` HAVING `last_order` IS NULL OR `last_order` < DATE_SUB(CURDATE(), INTERVAL 6 MONTH);
+SQL: SELECT c.id, c.name, c.email, c.tier, MAX(o.order_date) AS last_order
+FROM customers c
+LEFT JOIN orders o ON c.id = o.customer_id
+WHERE c.tier IN ('gold', 'platinum')
+GROUP BY c.id, c.name, c.email, c.tier
+HAVING last_order IS NULL OR last_order < DATE_SUB(CURDATE(), INTERVAL 6 MONTH);
 
 Question: "Top 5 products by revenue this year"
-SQL: SELECT `p`.`id`, `p`.`name`, `p`.`category`, SUM(`o`.`total_amount`) AS `revenue` FROM `products` `p` JOIN `orders` `o` ON `p`.`id` = `o`.`product_id` WHERE YEAR(`o`.`order_date`) = YEAR(CURDATE()) AND `o`.`status` NOT IN ('cancelled', 'returned') GROUP BY `p`.`id`, `p`.`name`, `p`.`category` ORDER BY `revenue` DESC LIMIT 5;
+SQL: SELECT p.id, p.name, p.category, SUM(o.total_amount) AS revenue
+FROM products p
+JOIN orders o ON p.id = o.product_id
+WHERE YEAR(o.order_date) = YEAR(CURDATE())
+  AND o.status NOT IN ('cancelled', 'returned')
+GROUP BY p.id, p.name, p.category
+ORDER BY revenue DESC
+LIMIT 5;
 
 === YOUR TASK ===
 
