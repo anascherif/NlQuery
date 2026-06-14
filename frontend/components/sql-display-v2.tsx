@@ -29,16 +29,22 @@ export function SqlDisplayV2({ sql, onExecute, executionTimeMs }: SqlDisplayProp
 
   const syntaxHighlight = (code: string) => {
     const keywords = ['SELECT', 'FROM', 'WHERE', 'JOIN', 'LEFT', 'RIGHT', 'INNER', 'ON', 'GROUP', 'BY', 'ORDER', 'DESC', 'ASC', 'LIMIT', 'AND', 'OR', 'AS', 'COUNT', 'SUM', 'AVG', 'MIN', 'MAX', 'HAVING', 'IN', 'NOT', 'BETWEEN', 'LIKE', 'IS', 'NULL', 'DISTINCT', 'CASE', 'WHEN', 'THEN', 'ELSE', 'END', 'UNION', 'ALL'];
-    let highlighted = code;
-    keywords.forEach((kw) => {
-      highlighted = highlighted.replace(
-        new RegExp(`\\b${kw}\\b`, 'gi'),
-        `<span class="text-cyan-400 font-semibold">${kw}</span>`
-      );
-    });
-    highlighted = highlighted.replace(/('.*?')/g, '<span class="text-emerald-400">$1</span>');
-    highlighted = highlighted.replace(/(\d+)/g, '<span class="text-amber-400">$1</span>');
-    return highlighted;
+    const kwPattern = new RegExp(`\\b(${keywords.join('|')})\\b`, 'gi');
+    const parts: { text: string; isHtml: boolean }[] = [];
+    let lastIdx = 0;
+    for (const m of code.matchAll(kwPattern)) {
+      if (m.index! > lastIdx) parts.push({ text: code.slice(lastIdx, m.index!), isHtml: false });
+      parts.push({ text: `<span class="text-cyan-400 font-semibold">${m[0]}</span>`, isHtml: true });
+      lastIdx = m.index! + m[0].length;
+    }
+    if (lastIdx < code.length) parts.push({ text: code.slice(lastIdx), isHtml: false });
+    return parts.map((p) => {
+      if (p.isHtml) return p.text;
+      let s = p.text;
+      s = s.replace(/('.*?')/g, '<span class="text-emerald-400">$1</span>');
+      s = s.replace(/\b(\d+)\b/g, '<span class="text-amber-400">$1</span>');
+      return s;
+    }).join('');
   };
 
   return (
