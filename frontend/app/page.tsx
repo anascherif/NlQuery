@@ -311,7 +311,14 @@ export default function Home() {
               {/* Persistent query input in header */}
               <div className="mt-4 flex gap-3 items-start">
                 <div className="flex-1">
-                  <QueryInputV2 onSubmit={handleQuery} disabled={state === 'loading'} />
+                  <QueryInputV2
+                    onSubmit={handleQuery}
+                    disabled={state === 'loading'}
+                    provider={provider}
+                    model={model}
+                    onProviderChange={setProvider}
+                    onModelChange={setModel}
+                  />
                 </div>
                 {connections.length > 0 && (
                   <div className="pt-[42px]">

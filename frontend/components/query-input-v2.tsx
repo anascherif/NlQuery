@@ -6,6 +6,10 @@ import { ChevronDown, Zap } from 'lucide-react';
 interface QueryInputProps {
   onSubmit: (query: string) => void;
   disabled?: boolean;
+  provider: string;
+  model: string;
+  onProviderChange: (provider: string) => void;
+  onModelChange: (model: string) => void;
 }
 
 const providers = [
@@ -33,19 +37,17 @@ const providers = [
   ]},
 ];
 
-export function QueryInputV2({ onSubmit, disabled }: QueryInputProps) {
+export function QueryInputV2({ onSubmit, disabled, provider, model, onProviderChange, onModelChange }: QueryInputProps) {
   const [query, setQuery] = useState('');
-  const [selectedProvider, setSelectedProvider] = useState('openrouter');
-  const [selectedModel, setSelectedModel] = useState('deepseek/deepseek-chat-v3-0324:free');
 
-  const currentProvider = providers.find(p => p.id === selectedProvider);
+  const currentProvider = providers.find(p => p.id === provider);
   const currentModels = currentProvider?.models || [];
 
   const handleProviderChange = (providerId: string) => {
-    setSelectedProvider(providerId);
+    onProviderChange(providerId);
     const newProvider = providers.find(p => p.id === providerId);
     if (newProvider && newProvider.models.length > 0) {
-      setSelectedModel(newProvider.models[0].id);
+      onModelChange(newProvider.models[0].id);
     }
   };
 
@@ -61,7 +63,7 @@ export function QueryInputV2({ onSubmit, disabled }: QueryInputProps) {
       <div className="flex gap-4 items-center flex-wrap">
         <div className="relative">
           <select
-            value={selectedProvider}
+            value={provider}
             onChange={(e) => handleProviderChange(e.target.value)}
             className="appearance-none bg-white/5 border border-white/10 rounded-lg px-3 py-2 text-sm text-foreground cursor-pointer input-glow pr-8"
           >
@@ -76,8 +78,8 @@ export function QueryInputV2({ onSubmit, disabled }: QueryInputProps) {
 
         <div className="relative">
           <select
-            value={selectedModel}
-            onChange={(e) => setSelectedModel(e.target.value)}
+            value={model}
+            onChange={(e) => onModelChange(e.target.value)}
             className="appearance-none bg-white/5 border border-white/10 rounded-lg px-3 py-2 text-sm text-foreground cursor-pointer input-glow pr-8"
           >
             {currentModels.map((m) => (
