@@ -11,18 +11,17 @@ from cryptography.fernet import Fernet, InvalidToken
 
 logger = logging.getLogger(__name__)
 
-# Load or generate encryption key
-_ENCRYPTION_KEY = os.environ.get("ENCRYPTION_KEY")
 
-if not _ENCRYPTION_KEY:
-    # Auto-generate a key and warn — in production, set ENCRYPTION_KEY env var
-    _ENCRYPTION_KEY = Fernet.generate_key().decode()
-    logger.warning(
-        "ENCRYPTION_KEY not set in environment. Generated a temporary key. "
-        "Set ENCRYPTION_KEY in your .env for persistent encryption across restarts."
-    )
-
-_fernet = Fernet(_ENCRYPTION_KEY if isinstance(_ENCRYPTION_KEY, bytes) else _ENCRYPTION_KEY.encode())
+def _get_fernet() -> Fernet:
+    """Get or create the Fernet cipher using ENCRYPTION_KEY from environment."""
+    key = os.environ.get("ENCRYPTION_KEY")
+    if not key:
+        key = Fernet.generate_key().decode()
+        logger.warning(
+            "ENCRYPTION_KEY not set in environment. Generated a temporary key. "
+            "Set ENCRYPTION_KEY in your .env for persistent encryption across restarts."
+        )
+    return Fernet(key if isinstance(key, bytes) else key.encode())
 
 
 def encrypt_password(plaintext: str) -> str:
@@ -35,7 +34,7 @@ def encrypt_password(plaintext: str) -> str:
     Returns:
         Base64-encoded encrypted string.
     """
-    return _fernet.encrypt(plaintext.encode()).decode()
+    return _get_fernet().encrypt(plaintext.encode()).decode()
 
 
 def decrypt_password(ciphertext: str) -> str:
@@ -52,7 +51,7 @@ def decrypt_password(ciphertext: str) -> str:
         InvalidToken: If the ciphertext is invalid or the key has changed.
     """
     try:
-        return _fernet.decrypt(ciphertext.encode()).decode()
+        return _get_fernet().decrypt(ciphertext.encode()).decode()
     except InvalidToken:
         logger.error("Failed to decrypt password — encryption key may have changed")
         raise ValueError("Failed to decrypt password. The encryption key may have changed.")
