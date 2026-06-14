@@ -381,7 +381,14 @@ export default function Home() {
                   )}
                 </div>
 
-                <QueryInputV2 onSubmit={handleQuery} disabled={false} />
+                <QueryInputV2
+                    onSubmit={handleQuery}
+                    disabled={false}
+                    provider={provider}
+                    model={model}
+                    onProviderChange={setProvider}
+                    onModelChange={setModel}
+                  />
               </div>
               </ScrollReveal>
 
