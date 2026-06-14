@@ -9,8 +9,8 @@ pymysql==1.1.1
 cryptography==44.0.0
 
 # LLM providers
-openai==1.58.1
-instructor==1.7.2
+openai==2.41.1
+instructor==1.15.1
 
 # SQL parsing
 sqlparse==0.5.3
