@@ -256,6 +256,11 @@ class SchemaExtractor:
             # For VARCHAR/ENUM columns with low cardinality, fetch sample values
             if self._should_fetch_samples(col_type):
                 col_info.sample_values = self._fetch_sample_values(table_name, col["name"])
+            # For date columns, fetch min/max range
+            if self._should_fetch_date_range(col_type):
+                date_range = self._fetch_date_range(table_name, col["name"])
+                if date_range:
+                    col_info.sample_values = [date_range]
 
             table_info.columns.append(col_info)
 
@@ -270,6 +275,26 @@ class SchemaExtractor:
         table_info.row_count = self._get_row_count(table_name)
 
         return table_info
+
+    def _should_fetch_date_range(self, col_type: str) -> bool:
+        """Check if a column is a date/time type suitable for min/max range."""
+        col_type_upper = col_type.upper()
+        return any(t in col_type_upper for t in ["DATE", "TIMESTAMP", "DATETIME"])
+
+    def _fetch_date_range(self, table_name: str, column_name: str) -> Optional[str]:
+        """Fetch min and max values for a date column."""
+        try:
+            with self.engine.connect() as conn:
+                result = conn.execute(
+                    text(f"SELECT MIN(`{column_name}`), MAX(`{column_name}`) FROM `{table_name}`")
+                )
+                row = result.one()
+                if row[0] and row[1]:
+                    return f"{row[0]} ... {row[1]}"
+            return None
+        except Exception as e:
+            logger.warning(f"Failed to fetch date range for {table_name}.{column_name}: {e}")
+            return None
 
     def _should_fetch_samples(self, col_type: str) -> bool:
         """
