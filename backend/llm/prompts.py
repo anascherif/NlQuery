@@ -18,18 +18,19 @@ CRITICAL RULES:
 3. Return ONLY SELECT queries — never write INSERT, UPDATE, DELETE, DROP, ALTER, CREATE, or TRUNCATE.
 4. Use proper JOINs based on foreign key relationships provided.
 5. When aggregating, include all non-aggregated columns in GROUP BY.
-6. Use appropriate date functions: DATE(), YEAR(), MONTH(), CURDATE(), NOW().
+6. Use appropriate date functions: DATE(), YEAR(), MONTH(), DATE_SUB(), NOW().
 7. Always consider NULL handling in WHERE and JOIN conditions.
 8. Write clean, readable SQL — use short table aliases (c, o, p), keep each clause on its own line, and avoid unnecessary quoting.
+9. **Check the date range shown next to each date column.** If "this year" is asked but the latest data is from an earlier year, use the latest available year instead of CURDATE(). Never use CURDATE() or YEAR(CURDATE()) for date filtering — use explicit years from the schema's date ranges instead.
+10. **Do NOT add `status != 'cancelled'` or similar status filters unless the user's question specifically asks for it** (e.g., "active customers", "completed orders", "excluding cancellations"). Most questions want ALL orders regardless of status.
 
 BUSINESS GLOSSARY:
 - "revenue" or "sales" = SUM(total_amount) from orders table
 - "customer tier" or "membership level" = tier column in customers table
 - "order value" = total_amount column in orders table
 - "active customers" = customers who have placed at least one non-cancelled order
-- "this year" = YEAR(order_date) = YEAR(CURDATE())
-- "last month" = order_date >= DATE_SUB(CURDATE(), INTERVAL 1 MONTH)
-- "last quarter" = order_date >= DATE_SUB(CURDATE(), INTERVAL 3 MONTH)
+- "last month" = order_date >= DATE_SUB(CURDATE(), INTERVAL 1 MONTH) — only if data covers recent dates
+- "last quarter" = order_date >= DATE_SUB(CURDATE(), INTERVAL 3 MONTH) — only if data covers recent dates
 
 You must respond with a structured JSON object containing:
 - sql: The MySQL query
@@ -50,7 +51,6 @@ Question: "Show me the top 10 customers by total spending"
 SQL: SELECT c.id, c.name, c.email, SUM(o.total_amount) AS total_spent
 FROM customers c
 JOIN orders o ON c.id = o.customer_id
-WHERE o.status != 'cancelled'
 GROUP BY c.id, c.name, c.email
 ORDER BY total_spent DESC
 LIMIT 10;
@@ -75,12 +75,10 @@ WHERE c.tier IN ('gold', 'platinum')
 GROUP BY c.id, c.name, c.email, c.tier
 HAVING last_order IS NULL OR last_order < DATE_SUB(CURDATE(), INTERVAL 6 MONTH);
 
-Question: "Top 5 products by revenue this year"
+Question: "Top 5 products by revenue"
 SQL: SELECT p.id, p.name, p.category, SUM(o.total_amount) AS revenue
 FROM products p
 JOIN orders o ON p.id = o.product_id
-WHERE YEAR(o.order_date) = YEAR(CURDATE())
-  AND o.status NOT IN ('cancelled', 'returned')
 GROUP BY p.id, p.name, p.category
 ORDER BY revenue DESC
 LIMIT 5;
@@ -97,6 +95,9 @@ Generate the MySQL query to answer this question. Return your response as struct
 # ═══════════════════════════════════════
 BACK_TRANSLATION_SYSTEM = """You are a SQL interpretation expert. Given a SQL query, you must describe 
 what question this query answers in one clear, natural language sentence.
+
+CRITICAL: Your goal is to match how a USER would phrase the question. If the SQL filters by the latest/last available year in the data (e.g. 2025), describe it as "this year" or "latest year" — not the explicit year. Likewise for "last month" or "last quarter". Use contextual terms, not raw date literals.
+
 Be specific about what data is being retrieved, any filters, groupings, or orderings.
 Respond with ONLY the natural language question — no preamble, no explanation."""
 
