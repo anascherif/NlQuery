@@ -20,7 +20,9 @@ interface GlassDropdownProps {
 
 export function GlassDropdown({ value, options, onChange, icon, label }: GlassDropdownProps) {
   const [open, setOpen] = useState(false);
+  const [openUp, setOpenUp] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
+  const panelRef = useRef<HTMLDivElement>(null);
 
   const selected = options.find((o) => o.value === value);
 
@@ -34,6 +36,20 @@ export function GlassDropdown({ value, options, onChange, icon, label }: GlassDr
     return () => document.removeEventListener('mousedown', handleClickOutside);
   }, []);
 
+  const handleToggle = () => {
+    if (!open && containerRef.current) {
+      const rect = containerRef.current.getBoundingClientRect();
+      const spaceBelow = window.innerHeight - rect.bottom;
+      setOpenUp(spaceBelow < 250);
+    }
+    setOpen(!open);
+  };
+
+  const handleSelect = (optValue: string) => {
+    onChange(optValue);
+    setOpen(false);
+  };
+
   return (
     <div ref={containerRef} className="relative">
       {label && (
@@ -41,7 +57,7 @@ export function GlassDropdown({ value, options, onChange, icon, label }: GlassDr
       )}
       <button
         type="button"
-        onClick={() => setOpen(!open)}
+        onClick={handleToggle}
         className="flex items-center gap-2 px-4 py-2.5 bg-white/[0.04] border border-white/[0.08] hover:border-cyan-500/30 rounded-xl text-sm text-foreground cursor-pointer transition-all duration-300 min-w-[180px] group"
       >
         {icon && (
@@ -62,11 +78,13 @@ export function GlassDropdown({ value, options, onChange, icon, label }: GlassDr
       <AnimatePresence>
         {open && (
           <motion.div
-            initial={{ opacity: 0, y: -8, scale: 0.96 }}
+            ref={panelRef}
+            initial={{ opacity: 0, y: openUp ? 8 : -8, scale: 0.96 }}
             animate={{ opacity: 1, y: 0, scale: 1 }}
-            exit={{ opacity: 0, y: -8, scale: 0.96 }}
+            exit={{ opacity: 0, y: openUp ? 8 : -8, scale: 0.96 }}
             transition={{ duration: 0.15, ease: [0.22, 1, 0.36, 1] }}
-            className="absolute top-full mt-2 left-0 min-w-[220px] bg-[#1a1a1a]/95 backdrop-blur-xl border border-white/[0.08] rounded-xl shadow-lg shadow-cyan-500/5 z-50 overflow-hidden"
+            className={`absolute ${openUp ? 'bottom-full mb-2' : 'top-full mt-2'} left-0 min-w-[220px] bg-[#1a1a1a]/95 backdrop-blur-xl border border-white/[0.08] rounded-xl shadow-lg shadow-cyan-500/5 z-[100] overflow-hidden`}
+            style={{ maxHeight: 'min(360px, 50vh)', overflowY: 'auto' }}
           >
             <div className="py-1">
               {options.map((opt) => {
@@ -75,7 +93,7 @@ export function GlassDropdown({ value, options, onChange, icon, label }: GlassDr
                   <button
                     key={opt.value}
                     type="button"
-                    onClick={() => { onChange(opt.value); setOpen(false); }}
+                    onClick={() => handleSelect(opt.value)}
                     className={`w-full flex items-center gap-3 px-4 py-2.5 text-sm text-left transition-all duration-200
                       ${isSelected ? 'text-cyan-400 bg-cyan-500/5 border-l-2 border-l-cyan-400' : 'text-muted-foreground hover:text-foreground hover:bg-white/[0.03] border-l-2 border-l-transparent'}
                     `}
