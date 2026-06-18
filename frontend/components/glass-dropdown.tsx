@@ -84,7 +84,7 @@ export function GlassDropdown({ value, options, onChange, icon, label }: GlassDr
             exit={{ opacity: 0, y: openUp ? 8 : -8, scale: 0.96 }}
             transition={{ duration: 0.15, ease: [0.22, 1, 0.36, 1] }}
             className={`absolute ${openUp ? 'bottom-full mb-2' : 'top-full mt-2'} left-0 min-w-[220px] bg-[#1a1a1a]/95 backdrop-blur-xl border border-white/[0.08] rounded-xl shadow-lg shadow-cyan-500/5 z-[100] overflow-hidden`}
-            style={{ maxHeight: 'min(360px, 50vh)', overflowY: 'auto' }}
+            style={{ maxHeight: '172px', overflowY: 'auto' }}
           >
             <div className="py-1">
               {options.map((opt) => {
