@@ -40,10 +40,10 @@ export function SqlDisplayV2({ sql, onExecute, executionTimeMs }: SqlDisplayProp
     if (lastIdx < code.length) parts.push({ text: code.slice(lastIdx), isHtml: false });
     return parts.map((p) => {
       if (p.isHtml) return p.text;
-      let s = p.text;
-      s = s.replace(/('.*?')/g, '<span class="text-emerald-400">$1</span>');
-      s = s.replace(/\b(\d+)\b/g, '<span class="text-amber-400">$1</span>');
-      return s;
+      return p.text.replace(/('[^']*'|\b\d+\b)/g, (m) => {
+        if (m.startsWith("'")) return `<span class="text-emerald-400">${m}</span>`;
+        return `<span class="text-amber-400">${m}</span>`;
+      });
     }).join('');
   };
 
