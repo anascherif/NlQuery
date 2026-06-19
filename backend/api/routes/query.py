@@ -115,6 +115,12 @@ async def process_query(
 
         # ── Step 3: Check for ambiguity ──
         if gen_result.clarification_needed:
+            unsupported_msg = next((a for a in gen_result.ambiguities if "can only generate SELECT" in a), None)
+            if unsupported_msg:
+                response.error = unsupported_msg
+                _save_history(query_id, session_id, request.question, None, None, None, 0,
+                              "error", [], unsupported_msg, request.provider, request.model)
+                return response
             try:
                 clarification = resolve_ambiguity(
                     question=request.question,
