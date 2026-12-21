@@ -10,7 +10,7 @@ pymysql==1.2.4
 cryptography==51.0.1
 
 # LLM providers (OpenAI-compatible APIs) and structured output
-openai==2.54.0
+openai==3.74.1
 instructor==1.18.0
 tenacity==9.2.1
 httpx==0.29.0
