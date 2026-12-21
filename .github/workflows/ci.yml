@@ -1,0 +1,199 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHON_VERSION: "3.11"
+  NODE_VERSION: "22"
+
+jobs:
+  # ── Backend: lint + unit tests ─────────────────────────────
+  backend:
+    name: Backend (lint + tests)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: backend
+    env:
+      # Unit tests never touch a real database; these only satisfy settings.
+      MYSQL_HOST: 127.0.0.1
+      MYSQL_PORT: "3306"
+      MYSQL_DATABASE: nlquery_test
+      MYSQL_USER: ci_app
+      MYSQL_PASSWORD: ci-dummy-app-password
+      MYSQL_READONLY_USER: ci_readonly
+      MYSQL_READONLY_PASSWORD: ci-dummy-readonly-password
+      OPENROUTER_API_KEY: ""
+      NVIDIA_API_KEY: ""
+      DEEPSEEK_API_KEY: ""
+      CORS_ORIGINS: http://localhost:3000
+      LOG_LEVEL: WARNING
+      HF_HUB_DISABLE_TELEMETRY: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: |
+            backend/requirements.txt
+            backend/requirements-dev.txt
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          # CPU-only torch: same as the Docker image, and much faster to install
+          pip install --index-url https://download.pytorch.org/whl/cpu torch
+          pip install -r requirements-dev.txt
+
+      - name: Ruff
+        run: ruff check . --output-format=github
+
+      - name: Generate throwaway encryption key
+        run: |
+          key=$(python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())")
+          echo "::add-mask::$key"
+          echo "ENCRYPTION_KEY=$key" >> "$GITHUB_ENV"
+
+      - name: Pytest
+        run: pytest -q
+
+  # ── Frontend: types + production build ─────────────────────
+  frontend:
+    name: Frontend (types + build)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: frontend
+    env:
+      NEXT_TELEMETRY_DISABLED: "1"
+      NEXT_PUBLIC_API_URL: http://localhost:8000
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Lint
+        run: |
+          if ls eslint.config.* .eslintrc* >/dev/null 2>&1; then
+            npm run lint
+          else
+            echo "No ESLint config found in frontend/, skipping lint."
+          fi
+
+      # Build first: it generates next-env.d.ts and route types that tsc needs.
+      - name: Build
+        run: npm run build
+
+      - name: Type check
+        run: npx --no-install tsc --noEmit
+
+  # ── Security: secrets + dependency audits ──────────────────
+  security:
+    name: Security scans
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Gitleaks (secret scan)
+        run: |
+          docker run --rm -v "$PWD:/repo" -w /repo zricethezav/gitleaks:v8.30.1 \
+            git --redact --no-banner --verbose --exit-code 1 /repo
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      # Advisory databases change daily. The audits report into the job
+      # summary without failing unrelated pull requests; Dependabot opens
+      # the upgrade PRs.
+      - name: pip-audit (backend)
+        continue-on-error: true
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip pip-audit
+          pip-audit -r backend/requirements.txt --desc on --format markdown > pip-audit.md || status=$?
+          cat pip-audit.md >> "$GITHUB_STEP_SUMMARY"
+          exit "${status:-0}"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: npm audit (frontend, production deps)
+        continue-on-error: true
+        working-directory: frontend
+        shell: bash
+        run: |
+          {
+            echo "### npm audit (high and above, production dependencies)"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          npm audit --audit-level=high --omit=dev | tee -a "$GITHUB_STEP_SUMMARY" || status=$?
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          exit "${status:-0}"
+
+  # ── Docker: compose config + image builds ──────────────────
+  docker:
+    name: Docker images
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    needs: [backend, frontend]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate docker-compose.yml
+        env:
+          MYSQL_ROOT_PASSWORD: ci-dummy-root
+          MYSQL_PASSWORD: ci-dummy-app
+          MYSQL_READONLY_PASSWORD: ci-dummy-readonly
+          ENCRYPTION_KEY: ci-dummy-key
+        run: docker compose config --quiet
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build backend image
+        uses: docker/build-push-action@v6
+        with:
+          context: ./backend
+          file: ./backend/Dockerfile
+          push: false
+          tags: nlquery-backend:ci
+          cache-from: type=gha,scope=backend
+          cache-to: type=gha,mode=max,scope=backend
+
+      - name: Build frontend image
+        uses: docker/build-push-action@v6
+        with:
+          context: ./frontend
+          file: ./frontend/Dockerfile
+          push: false
+          tags: nlquery-frontend:ci
+          build-args: |
+            NEXT_PUBLIC_API_URL=http://localhost:8000
+          cache-from: type=gha,scope=frontend
+          cache-to: type=gha,mode=max,scope=frontend

@@ -5,26 +5,42 @@ All Pydantic models for API input validation and response serialization.
 """
 
 from typing import Any, Optional
-from pydantic import BaseModel, Field
 
+from pydantic import BaseModel, Field, field_validator
 
 # ── Request Models ─────────────────────
 
 class QueryRequest(BaseModel):
     """Request body for POST /v1/query."""
-    question: str = Field(description="Natural language question about the database")
-    provider: Optional[str] = Field(default=None, description="LLM provider override")
-    model: Optional[str] = Field(default=None, description="LLM model override")
+    question: str = Field(
+        min_length=1, max_length=2000,
+        description="Natural language question about the database",
+    )
+    provider: Optional[str] = Field(default=None, max_length=50, description="LLM provider override")
+    model: Optional[str] = Field(default=None, max_length=200, description="LLM model override")
     enable_multi_query: bool = Field(default=False, description="Enable multi-query validation")
-    sql_override: Optional[str] = Field(default=None, description="Manual SQL to execute instead of generating")
-    connection_id: Optional[str] = Field(default=None, description="Database connection ID to use")
+    sql_override: Optional[str] = Field(
+        default=None, max_length=10_000,
+        description="Manual SQL to execute instead of generating (still guardrail-checked)",
+    )
+    connection_id: Optional[str] = Field(
+        default=None, max_length=36, description="Database connection ID to use"
+    )
+
+    @field_validator("question")
+    @classmethod
+    def _strip_question(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("Question cannot be empty")
+        return value
 
 
 class FeedbackRequest(BaseModel):
     """Request body for POST /v1/feedback."""
-    query_id: str = Field(description="ID of the query to provide feedback on")
+    query_id: str = Field(max_length=36, description="ID of the query to provide feedback on")
     is_correct: bool = Field(description="Whether the query result was correct")
-    comment: Optional[str] = Field(default=None, description="Optional feedback comment")
+    comment: Optional[str] = Field(default=None, max_length=2000, description="Optional feedback comment")
 
 
 # ── Response Models ────────────────────
@@ -147,13 +163,18 @@ class ProviderInfo(BaseModel):
 
 class ConnectionCreateRequest(BaseModel):
     """Request body for POST /v1/connections."""
-    name: str = Field(description="Friendly connection name (e.g., 'Production DB')")
-    host: str = Field(description="Database host")
-    port: int = Field(default=3306, description="Database port")
-    database: str = Field(description="Database name")
-    username: str = Field(description="Database username")
-    password: str = Field(description="Database password")
+    name: str = Field(min_length=1, max_length=255, description="Friendly connection name (e.g., 'Production DB')")
+    host: str = Field(min_length=1, max_length=253, description="Database host")
+    port: int = Field(default=3306, ge=1, le=65535, description="Database port")
+    database: str = Field(min_length=1, max_length=64, description="Database name")
+    username: str = Field(min_length=1, max_length=32, description="Database username (use a SELECT-only account)")
+    password: str = Field(default="", max_length=1024, description="Database password")
     is_default: bool = Field(default=False, description="Set as default connection")
+
+    @field_validator("name", "host", "database", "username")
+    @classmethod
+    def _strip(cls, value: str) -> str:
+        return value.strip()
 
 
 class ConnectionResponse(BaseModel):

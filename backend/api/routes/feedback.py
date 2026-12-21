@@ -1,15 +1,16 @@
 """
 Feedback API Route
 
-POST /v1/feedback — Record user feedback on query results.
+POST /v1/feedback — Record user feedback on one of the caller's own queries.
 """
 
 import logging
 import uuid
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import text
 
+from api.deps import require_session_id
 from api.models import FeedbackRequest, FeedbackResponse
 from database.connection import get_app_session
 
@@ -18,74 +19,66 @@ router = APIRouter()
 
 
 @router.post("/feedback", response_model=FeedbackResponse)
-async def submit_feedback(request: FeedbackRequest) -> FeedbackResponse:
+def submit_feedback(
+    request: FeedbackRequest,
+    session_id: str = Depends(require_session_id),
+) -> FeedbackResponse:
     """
     Record user feedback on a query result.
 
-    If is_correct=True, saves as few-shot example candidate.
-    If is_correct=False, saves as eval test case for improvement.
-
-    Args:
-        request: FeedbackRequest with query_id, is_correct, and optional comment.
-
-    Returns:
-        FeedbackResponse confirming the feedback was recorded.
+    Only the session that ran the query can rate it, and each query is
+    rated once. Correct answers become verified few-shot candidates;
+    incorrect ones are kept as unverified evaluation cases.
     """
-    feedback_id = str(uuid.uuid4())
-
     try:
         with get_app_session() as session:
-            # Save feedback
+            row = session.execute(
+                text("""
+                    SELECT question, sql_query FROM query_history
+                    WHERE id = :qid AND session_id = :sid
+                """),
+                {"qid": request.query_id, "sid": session_id},
+            ).fetchone()
+            if not row:
+                raise HTTPException(status_code=404, detail="Query not found")
+
+            already = session.execute(
+                text("SELECT COUNT(*) FROM query_feedback WHERE query_id = :qid"),
+                {"qid": request.query_id},
+            ).scalar()
+            if already:
+                return FeedbackResponse(success=True, message="Feedback was already recorded for this query.")
+
             session.execute(
                 text("""
                     INSERT INTO query_feedback (id, query_id, is_correct, comment)
                     VALUES (:id, :qid, :correct, :comment)
                 """),
                 {
-                    "id": feedback_id,
+                    "id": str(uuid.uuid4()),
                     "qid": request.query_id,
                     "correct": request.is_correct,
                     "comment": request.comment,
                 },
             )
 
-            # Get the original query for few-shot/eval storage
-            result = session.execute(
-                text("SELECT question, sql_query FROM query_history WHERE id = :qid"),
-                {"qid": request.query_id},
-            )
-            row = result.fetchone()
-
-            if row and row[0] and row[1]:
-                if request.is_correct:
-                    # Save as few-shot example candidate
-                    session.execute(
-                        text("""
-                            INSERT INTO few_shot_candidates (question, sql_query, verified, source)
-                            VALUES (:q, :sql, TRUE, 'feedback')
-                        """),
-                        {"q": row[0], "sql": row[1]},
-                    )
-                    logger.info(f"Positive feedback saved as few-shot candidate for query {request.query_id}")
-                else:
-                    # Save as eval test case (negative example)
-                    session.execute(
-                        text("""
-                            INSERT INTO few_shot_candidates (question, sql_query, verified, source)
-                            VALUES (:q, :sql, FALSE, 'feedback')
-                        """),
-                        {"q": row[0], "sql": row[1]},
-                    )
-                    logger.info(f"Negative feedback saved as eval case for query {request.query_id}")
+            question, sql_query = row
+            if question and sql_query:
+                session.execute(
+                    text("""
+                        INSERT INTO few_shot_candidates (question, sql_query, verified, source)
+                        VALUES (:q, :sql, :verified, 'feedback')
+                    """),
+                    {"q": question, "sql": sql_query, "verified": bool(request.is_correct)},
+                )
 
         return FeedbackResponse(
             success=True,
-            message="Thank you! Your feedback helps improve query accuracy."
+            message="Thank you! Your feedback helps improve query accuracy.",
         )
 
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Failed to save feedback: {e}")
-        return FeedbackResponse(
-            success=False,
-            message=f"Failed to save feedback: {str(e)}"
-        )
+        return FeedbackResponse(success=False, message="Failed to save feedback. Please try again.")

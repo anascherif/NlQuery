@@ -25,3 +25,5 @@ yarn-error.log*
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+# written locally by `next dev`; not part of the project
+AGENTS.md

@@ -1,0 +1,28 @@
+[tool.ruff]
+target-version = "py311"
+line-length = 120
+extend-exclude = ["cache"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "S", "UP", "BLE"]
+ignore = [
+  "E501",   # long SQL strings and prompts read better unwrapped
+  "UP045",  # keep Optional[...] for readability
+  "UP006", "UP035",
+  "S101",   # asserts are fine
+  "S608",   # SQL is built from quoted, introspected identifiers only (see _q())
+  "BLE001", # broad excepts are deliberate at I/O boundaries (logged, user-safe message)
+  "B008",   # FastAPI Depends()/Header() in defaults
+  "S105", "S106",
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S", "B"]
+"eval/*" = ["S"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["api", "config", "database", "llm", "sql", "main"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
