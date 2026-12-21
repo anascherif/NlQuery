@@ -408,10 +408,45 @@ To expose NLQuery beyond your machine, keep the loopback bindings and put a TLS-
 
 ## Roadmap
 
+### Security
 - [ ] Server-issued, signed sessions and user authentication instead of client-generated session ids
+- [ ] Column-level data masking: mark sensitive columns (emails, phone numbers, salaries) per connection and redact them in results and in everything sent to the LLM
+- [ ] Query cost guard: run `EXPLAIN` first and refuse queries whose estimated rows or full-table scans exceed a budget
+- [ ] Tamper-evident audit log: hash-chain `guardrail_log` and query history so edits or deletions are detectable, with an audit view in the UI
+- [ ] Envelope encryption for saved credentials through a KMS or Vault, replacing the single `ENCRYPTION_KEY`
+- [ ] Prompt-injection test suite: hostile questions and poisoned sample values run in CI, and the build fails if any produces SQL that passes the guardrails and reads what it shouldn't
+
+### Backend
 - [ ] PostgreSQL support for saved connections
-- [ ] Charts for query results
 - [ ] Few-shot retrieval from verified feedback (`few_shot_candidates`)
+- [ ] Live pipeline progress streamed to the UI with Server-Sent Events (generate, guardrails, execute, score)
+- [ ] Result cache keyed by normalized SQL and a schema fingerprint, so repeated questions return instantly
+- [ ] Redis-backed rate limiting and caches, so several backend workers share the same limits
+- [ ] Background jobs for slow validation steps (multi-query agreement) with results pushed when ready
+
+### System design
+- [ ] Dialect layer with `sqlglot` so the same pipeline targets MySQL, PostgreSQL, SQLite and DuckDB
+- [ ] Per-connection semantic layer: a YAML glossary of business metrics ("revenue", "active customer") that replaces the glossary hard-coded in the prompt
+- [ ] Automatic schema change detection that refreshes cached schema and embeddings when a table changes
+- [ ] Observability with OpenTelemetry traces per pipeline step and a Grafana dashboard for latency, blocks and confidence
+
+### Workflow and DevOps
+- [ ] Nightly evaluation run on the golden queries, with an accuracy badge and a regression alert in CI
+- [ ] End-to-end browser tests (Playwright) for asking, blocking, clarifying and saving connections
+- [ ] Pre-commit hooks for ruff, eslint and gitleaks
+- [ ] Signed container images and an SBOM on every release
+- [ ] One-command cloud deploy templates (Render or Fly.io) and a Helm chart
+
+### Frontend and user experience
+- [ ] Charts for query results, with the chart type picked from the shape of the data
+- [ ] Follow-up questions in context ("now only for 2025", "split by country") that refine the previous query
+- [ ] Saved queries and shareable read-only result links
+- [ ] Interactive ER diagram of the schema, with click-to-ask on any table
+- [ ] SQL editor with syntax highlighting and live guardrail warnings while typing
+- [ ] Command palette (Ctrl/Cmd + K) for history, saved queries and connections
+- [ ] Starter questions generated from the connected schema, so a new database is useful in one click
+- [ ] Export to Excel and Parquet, and copy as a Markdown table
+- [ ] Questions in French and Arabic, with a right-to-left interface
 
 ## Security
 
