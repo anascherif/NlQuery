@@ -19,7 +19,11 @@ from sql.validator import (
 
 @pytest.fixture(autouse=True)
 def fresh_providers():
+    """Known provider setup for every test: only openrouter has a key."""
     providers._init_providers()
+    providers.PROVIDERS["openrouter"].api_key = "test-key"
+    providers.PROVIDERS["nvidia"].api_key = ""
+    providers.PROVIDERS["deepseek"].api_key = ""
     yield
     providers._init_providers()
 
