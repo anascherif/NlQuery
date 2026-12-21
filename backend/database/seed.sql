@@ -7,14 +7,10 @@
 CREATE DATABASE IF NOT EXISTS nlquery CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
 USE nlquery;
 
--- ── Create read-only user ────────────
-CREATE USER IF NOT EXISTS 'nlquery_readonly'@'%' IDENTIFIED BY 'readonly_secret_2024';
-GRANT SELECT ON nlquery.* TO 'nlquery_readonly'@'%';
-
--- Create application user
-CREATE USER IF NOT EXISTS 'nlquery_app'@'%' IDENTIFIED BY 'nlquery_secret_2024';
-GRANT ALL PRIVILEGES ON nlquery.* TO 'nlquery_app'@'%';
-FLUSH PRIVILEGES;
+-- Database accounts are NOT created here (no passwords in source control).
+--   Docker:  docker/mysql/00-users.sh creates them from .env on first boot.
+--   Local:   setup_local.py creates them from .env.
+-- Least-privilege grants for the read-only account live in grants.sql.
 
 -- ═══════════════════════════════════════
 -- TABLE: customers

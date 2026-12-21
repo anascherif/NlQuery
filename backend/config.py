@@ -7,9 +7,9 @@ from environment variables or .env file. Zero hardcoded credentials.
 
 from pathlib import Path
 
-from pydantic_settings import BaseSettings
 from pydantic import Field
-from typing import Optional
+from pydantic_settings import BaseSettings
+from sqlalchemy.engine import URL
 
 
 def _find_env_file() -> str:
@@ -64,21 +64,64 @@ class Settings(BaseSettings):
     app_name: str = Field(default="NLQuery", description="Application name")
     debug: bool = Field(default=False, description="Enable debug mode")
     log_level: str = Field(default="INFO", description="Logging level")
+    enable_docs: bool = Field(default=True, description="Serve the OpenAPI docs at /docs")
+
+    # ── Security ──────────────────────────
+    encryption_key: str = Field(
+        default="",
+        description=(
+            "Fernet key(s) used to encrypt saved connection passwords. "
+            "Comma-separated to rotate: the first key encrypts, all keys decrypt."
+        ),
+    )
+    cors_origins: str = Field(
+        default="http://localhost:3000,http://127.0.0.1:3000",
+        description="Comma-separated list of origins allowed to call the API",
+    )
+    rate_limit_per_minute: int = Field(
+        default=20, ge=0, description="Max LLM-backed requests per client per minute (0 disables)"
+    )
+    allow_private_db_hosts: bool = Field(
+        default=True,
+        description="Allow saved connections to private network ranges (10/8, 172.16/12, 192.168/16)",
+    )
+    allow_custom_models: bool = Field(
+        default=False,
+        description="Allow clients to request models outside each provider's allowlist",
+    )
+    max_question_length: int = Field(default=2000, description="Max characters in a question")
 
     @property
-    def mysql_url(self) -> str:
-        """Build the MySQL connection URL for the application user."""
-        return (
-            f"mysql+pymysql://{self.mysql_user}:{self.mysql_password}"
-            f"@{self.mysql_host}:{self.mysql_port}/{self.mysql_database}"
+    def cors_origin_list(self) -> list[str]:
+        """CORS origins as a clean list."""
+        return [o.strip() for o in self.cors_origins.split(",") if o.strip()]
+
+    @property
+    def mysql_url(self) -> URL:
+        """Build the MySQL connection URL for the application user.
+
+        URL.create escapes every component, so passwords containing
+        characters such as @ / ? # cannot break or rewrite the URL.
+        """
+        return URL.create(
+            "mysql+pymysql",
+            username=self.mysql_user,
+            password=self.mysql_password,
+            host=self.mysql_host,
+            port=self.mysql_port,
+            database=self.mysql_database,
         )
 
     @property
-    def mysql_readonly_url(self) -> str:
+    def mysql_readonly_url(self) -> URL:
         """Build the MySQL connection URL for the read-only user."""
-        return (
-            f"mysql+pymysql://{self.mysql_readonly_user}:{self.mysql_readonly_password}"
-            f"@{self.mysql_host}:{self.mysql_port}/{self.mysql_database}"
+        return URL.create(
+            "mysql+pymysql",
+            username=self.mysql_readonly_user,
+            password=self.mysql_readonly_password,
+            host=self.mysql_host,
+            port=self.mysql_port,
+            database=self.mysql_database,
         )
 
     model_config = {

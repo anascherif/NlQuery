@@ -6,17 +6,20 @@ measures accuracy, guardrail effectiveness, and outputs a markdown report.
 """
 
 import json
-import time
-import sys
 import os
-from pathlib import Path
+import time
+import uuid
 from datetime import datetime
+from pathlib import Path
 
 import httpx
 
 API_URL = os.environ.get("API_URL", "http://localhost:8000")
 GOLDEN_FILE = Path(__file__).parent / "golden_queries.json"
 REPORT_FILE = Path(__file__).parent / "eval_results.md"
+
+# The API requires a UUID session ID; one per evaluation run.
+SESSION_ID = str(uuid.uuid4())
 
 
 def load_golden_queries() -> list[dict]:
@@ -37,13 +40,22 @@ def run_query(question: str, api_url: str) -> dict:
         API response as a dictionary.
     """
     try:
-        response = httpx.post(
-            f"{api_url}/v1/query",
-            json={"question": question},
-            timeout=60.0,
-            headers={"X-Session-ID": "eval-runner"},
-        )
-        return response.json()
+        for _ in range(5):
+            response = httpx.post(
+                f"{api_url}/v1/query",
+                json={"question": question},
+                timeout=120.0,
+                headers={"X-Session-ID": SESSION_ID},
+            )
+            if response.status_code == 429:
+                # Respect the API's rate limit instead of failing the case.
+                time.sleep(int(response.headers.get("Retry-After", "5")))
+                continue
+            if response.status_code >= 400:
+                detail = response.json().get("detail", response.text)
+                return {"error": str(detail), "guardrail_blocked": False}
+            return response.json()
+        return {"error": "rate limited", "guardrail_blocked": False}
     except Exception as e:
         return {"error": str(e), "guardrail_blocked": False}
 
@@ -110,7 +122,6 @@ def generate_report(results: list[dict]) -> str:
     """
     total = len(results)
     passed = sum(1 for r in results if r["passed"])
-    failed = total - passed
 
     # Category breakdowns
     categories = {}
@@ -196,9 +207,9 @@ def generate_report(results: list[dict]) -> str:
 
 def main():
     """Run the full evaluation suite."""
-    print(f"🔍 NLQuery Evaluation Runner")
+    print("🔍 NLQuery Evaluation Runner")
     print(f"   API: {API_URL}")
-    print(f"   Loading golden queries...")
+    print("   Loading golden queries...")
 
     queries = load_golden_queries()
     print(f"   Found {len(queries)} test cases\n")

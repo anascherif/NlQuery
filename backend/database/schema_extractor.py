@@ -6,10 +6,11 @@ Extracts tables, columns, types, constraints, and sample values.
 Includes embedding-based schema filtering for relevant table selection.
 """
 
+import hashlib
 import json
 import logging
-import os
-from dataclasses import dataclass, field, asdict
+import threading
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 
@@ -18,8 +19,20 @@ from sqlalchemy import inspect, text
 from sqlalchemy.engine import Engine
 
 from config import settings
+from llm.embeddings import cosine_similarity, get_embedding_model
 
 logger = logging.getLogger(__name__)
+
+# NLQuery's own tables, never exposed to the LLM or the schema explorer.
+SYSTEM_TABLES = frozenset({
+    "query_history", "query_feedback", "guardrail_log",
+    "few_shot_candidates", "database_connections",
+})
+
+
+def _q(identifier: str) -> str:
+    """Quote a MySQL identifier (backticks doubled inside)."""
+    return "`" + identifier.replace("`", "``") + "`"
 
 
 @dataclass
@@ -171,7 +184,32 @@ class SchemaExtractor:
         self.engine = engine
         self._schema_context: Optional[SchemaContext] = None
         self._embeddings: Optional[dict[str, np.ndarray]] = None
-        self._embedding_model = None
+        self._lock = threading.RLock()
+
+    @property
+    def database_name(self) -> str:
+        """Name of the database this extractor introspects."""
+        return self.engine.url.database or ""
+
+    def table_names(self) -> list[str]:
+        """Names of the user-visible tables (system tables excluded)."""
+        return [t.name for t in self.extract_schema().tables]
+
+    def _cache_file(self) -> Path:
+        """Embedding cache file, unique per database server + schema shape.
+
+        One shared file for every database meant that a user's own
+        connection reused the default database's table embeddings.
+        """
+        url = self.engine.url
+        schema = self.extract_schema()
+        shape = "|".join(
+            f"{t.name}:{','.join(c.name for c in t.columns)}" for t in schema.tables
+        )
+        key = hashlib.sha256(
+            f"{url.host}|{url.port}|{url.database}|{settings.embedding_model}|{shape}".encode()
+        ).hexdigest()[:24]
+        return Path(settings.embedding_cache_dir) / f"table_embeddings_{key}.json"
 
     def extract_schema(self) -> SchemaContext:
         """
@@ -183,16 +221,18 @@ class SchemaExtractor:
         """
         if self._schema_context is not None:
             return self._schema_context
+        with self._lock:
+            if self._schema_context is not None:
+                return self._schema_context
+            return self._extract_schema_locked()
 
+    def _extract_schema_locked(self) -> SchemaContext:
         inspector = inspect(self.engine)
         schema_context = SchemaContext()
         table_names = inspector.get_table_names()
 
-        # Skip system tables
-        skip_tables = {"query_history", "query_feedback", "guardrail_log", "few_shot_candidates", "database_connections"}
-
         for table_name in table_names:
-            if table_name in skip_tables:
+            if table_name.lower() in SYSTEM_TABLES:
                 continue
 
             table_info = self._extract_table(inspector, table_name)
@@ -228,7 +268,7 @@ class SchemaExtractor:
         # Build FK lookup: column_name -> referred_table.referred_column
         fk_column_map: dict[str, str] = {}
         for fk in fk_list:
-            for local_col, ref_col in zip(fk["constrained_columns"], fk["referred_columns"]):
+            for local_col, ref_col in zip(fk["constrained_columns"], fk["referred_columns"], strict=False):
                 fk_column_map[local_col] = f"{fk['referred_table']}.{ref_col}"
 
             table_info.foreign_keys.append(
@@ -286,7 +326,7 @@ class SchemaExtractor:
         try:
             with self.engine.connect() as conn:
                 result = conn.execute(
-                    text(f"SELECT MIN(`{column_name}`), MAX(`{column_name}`) FROM `{table_name}`")
+                    text(f"SELECT MIN({_q(column_name)}), MAX({_q(column_name)}) FROM {_q(table_name)}")
                 )
                 row = result.one()
                 if row[0] and row[1]:
@@ -325,19 +365,20 @@ class SchemaExtractor:
             with self.engine.connect() as conn:
                 # First check cardinality
                 count_result = conn.execute(
-                    text(f"SELECT COUNT(DISTINCT `{column_name}`) AS cnt FROM `{table_name}`")
+                    text(f"SELECT COUNT(DISTINCT {_q(column_name)}) AS cnt FROM {_q(table_name)}")
                 )
                 count = count_result.scalar()
 
                 if count is not None and count <= max_distinct:
                     result = conn.execute(
                         text(
-                            f"SELECT DISTINCT `{column_name}` FROM `{table_name}` "
-                            f"WHERE `{column_name}` IS NOT NULL "
-                            f"ORDER BY `{column_name}` LIMIT {max_distinct}"
+                            f"SELECT DISTINCT {_q(column_name)} FROM {_q(table_name)} "
+                            f"WHERE {_q(column_name)} IS NOT NULL "
+                            f"ORDER BY {_q(column_name)} LIMIT {int(max_distinct)}"
                         )
                     )
-                    return [str(row[0]) for row in result]
+                    # Sample values end up in LLM prompts: keep them short.
+                    return [str(row[0])[:60] for row in result]
             return []
         except Exception as e:
             logger.warning(f"Failed to fetch sample values for {table_name}.{column_name}: {e}")
@@ -355,23 +396,18 @@ class SchemaExtractor:
         """
         try:
             with self.engine.connect() as conn:
-                result = conn.execute(text(f"SELECT COUNT(*) FROM `{table_name}`"))
+                result = conn.execute(text(f"SELECT COUNT(*) FROM {_q(table_name)}"))
                 return result.scalar() or 0
         except Exception as e:
             logger.warning(f"Failed to get row count for {table_name}: {e}")
             return 0
 
     def _get_embedding_model(self):
-        """Lazily load the sentence-transformers model."""
-        if self._embedding_model is None:
-            try:
-                from sentence_transformers import SentenceTransformer
-                self._embedding_model = SentenceTransformer(settings.embedding_model)
-                logger.info(f"Loaded embedding model: {settings.embedding_model}")
-            except Exception as e:
-                logger.error(f"Failed to load embedding model: {e}")
-                raise
-        return self._embedding_model
+        """Shared sentence-transformers model (loaded once per process)."""
+        model = get_embedding_model()
+        if model is None:
+            raise RuntimeError("Embedding model unavailable")
+        return model
 
     def embed_schema(self) -> dict[str, np.ndarray]:
         """
@@ -384,8 +420,8 @@ class SchemaExtractor:
         if self._embeddings is not None:
             return self._embeddings
 
-        cache_dir = Path(settings.embedding_cache_dir)
-        cache_file = cache_dir / "table_embeddings.json"
+        cache_file = self._cache_file()
+        cache_dir = cache_file.parent
 
         # Try loading from cache
         if cache_file.exists():
@@ -413,7 +449,7 @@ class SchemaExtractor:
         vectors = model.encode(texts, show_progress_bar=False)
 
         self._embeddings = {
-            name: vec for name, vec in zip(table_names, vectors)
+            name: vec for name, vec in zip(table_names, vectors, strict=True)
         }
 
         # Cache to disk
@@ -461,12 +497,10 @@ class SchemaExtractor:
             question_vec = model.encode([question], show_progress_bar=False)[0]
 
             # Compute cosine similarities
-            similarities = {}
-            for table_name, table_vec in embeddings.items():
-                cos_sim = float(np.dot(question_vec, table_vec) / (
-                    np.linalg.norm(question_vec) * np.linalg.norm(table_vec) + 1e-8
-                ))
-                similarities[table_name] = cos_sim
+            similarities = {
+                table_name: cosine_similarity(question_vec, table_vec)
+                for table_name, table_vec in embeddings.items()
+            }
 
             # Filter by threshold
             relevant = [
@@ -474,8 +508,15 @@ class SchemaExtractor:
                 if sim >= threshold
             ]
 
-            # Merge with explicit mentions
-            result = list(set(relevant + explicit_tables))
+            # Merge with explicit mentions, then add the tables they reference
+            # through foreign keys so the model can write the JOINs it needs.
+            selected = set(relevant + explicit_tables)
+            for table in schema.tables:
+                if table.name in selected:
+                    for fk in table.foreign_keys:
+                        if fk.referred_table in all_table_names:
+                            selected.add(fk.referred_table)
+            result = sorted(selected)
 
             # If nothing matched, return all tables as fallback
             if not result:
@@ -497,10 +538,12 @@ class SchemaExtractor:
 
     def invalidate_cache(self) -> None:
         """Clear all cached schema and embedding data."""
+        try:
+            cache_file = self._cache_file()
+            if cache_file.exists():
+                cache_file.unlink()
+        except Exception as e:
+            logger.warning(f"Could not remove embedding cache: {e}")
         self._schema_context = None
         self._embeddings = None
-        cache_dir = Path(settings.embedding_cache_dir)
-        cache_file = cache_dir / "table_embeddings.json"
-        if cache_file.exists():
-            cache_file.unlink()
         logger.info("Schema and embedding caches invalidated")

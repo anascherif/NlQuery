@@ -5,31 +5,40 @@ CRUD endpoints for managing dynamic database connections.
 Supports creating, listing, deleting, testing, and setting default connections.
 """
 
-import json
 import logging
 import uuid
-from datetime import datetime, timezone
-from typing import Optional
+from datetime import UTC, datetime
 
-from fastapi import APIRouter, Header, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import text
 
+from api.deps import rate_limit_connections, require_session_id
 from api.models import (
-    ConnectionCreateRequest, ConnectionResponse, ConnectionListResponse,
+    ConnectionCreateRequest,
+    ConnectionListResponse,
+    ConnectionResponse,
     ConnectionTestResponse,
 )
 from database.connection import get_app_session
-from database.encryption import encrypt_password, decrypt_password
-from database.connection_manager import validate_host, test_connection
+from database.connection_manager import (
+    engine_cache,
+    resolve_and_validate_host,
+    test_connection,
+    validate_connection_fields,
+)
+from database.encryption import decrypt_password, encrypt_password
+
+# Cap how many connections one session can store.
+MAX_CONNECTIONS_PER_SESSION = 20
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
-@router.post("/connections", response_model=ConnectionResponse)
-async def create_connection(
+@router.post("/connections", response_model=ConnectionResponse, dependencies=[Depends(rate_limit_connections)])
+def create_connection(
     request: ConnectionCreateRequest,
-    x_session_id: Optional[str] = Header(default=None, alias="X-Session-ID"),
+    session_id: str = Depends(require_session_id),
 ) -> ConnectionResponse:
     """
     Save a new database connection.
@@ -37,16 +46,13 @@ async def create_connection(
     Validates the host, encrypts the password, and stores the connection.
     The first connection created is automatically set as default.
     """
-    session_id = x_session_id or "anonymous"
-
-    # Validate host for SSRF protection
-    valid, error = validate_host(request.host)
+    # Validate host for SSRF protection, then the other fields
+    valid, error, _ = resolve_and_validate_host(request.host)
     if not valid:
         raise HTTPException(status_code=400, detail=error)
-
-    # Validate port range
-    if request.port < 1 or request.port > 65535:
-        raise HTTPException(status_code=400, detail="Port must be between 1 and 65535")
+    field_error = validate_connection_fields(request.port, request.database, request.username)
+    if field_error:
+        raise HTTPException(status_code=400, detail=field_error)
 
     conn_id = str(uuid.uuid4())
     encrypted_pw = encrypt_password(request.password)
@@ -68,6 +74,11 @@ async def create_connection(
             {"sid": session_id},
         ).scalar()
 
+        if count >= MAX_CONNECTIONS_PER_SESSION:
+            raise HTTPException(
+                status_code=400,
+                detail=f"You can save at most {MAX_CONNECTIONS_PER_SESSION} connections.",
+            )
         if count == 0:
             is_default = True
 
@@ -85,7 +96,7 @@ async def create_connection(
                 "port": request.port, "db": request.database,
                 "user": request.username, "pw": encrypted_pw,
                 "default": is_default,
-                "now": datetime.now(timezone.utc),
+                "now": datetime.now(UTC),
             },
         )
 
@@ -99,19 +110,18 @@ async def create_connection(
         is_default=is_default,
         status="untested",
         last_tested=None,
-        created_at=datetime.now(timezone.utc).isoformat(),
+        created_at=datetime.now(UTC).isoformat(),
     )
 
 
 @router.get("/connections", response_model=ConnectionListResponse)
-async def list_connections(
-    x_session_id: Optional[str] = Header(default=None, alias="X-Session-ID"),
+def list_connections(
+    session_id: str = Depends(require_session_id),
 ) -> ConnectionListResponse:
     """
     List all saved database connections for the current session.
     Passwords are never returned in the response.
     """
-    session_id = x_session_id or "anonymous"
 
     with get_app_session() as session:
         result = session.execute(
@@ -145,15 +155,14 @@ async def list_connections(
 
 
 @router.delete("/connections/{connection_id}")
-async def delete_connection(
+def delete_connection(
     connection_id: str,
-    x_session_id: Optional[str] = Header(default=None, alias="X-Session-ID"),
+    session_id: str = Depends(require_session_id),
 ):
     """
     Delete a saved database connection.
     If the deleted connection was the default, promote the next oldest connection.
     """
-    session_id = x_session_id or "anonymous"
 
     with get_app_session() as session:
         # Check ownership
@@ -186,19 +195,24 @@ async def delete_connection(
                 {"sid": session_id},
             )
 
+    # Close any pooled sockets to that database right away.
+    engine_cache.evict(connection_id)
     return {"success": True, "message": "Connection deleted"}
 
 
-@router.post("/connections/{connection_id}/test", response_model=ConnectionTestResponse)
-async def test_connection_endpoint(
+@router.post(
+    "/connections/{connection_id}/test",
+    response_model=ConnectionTestResponse,
+    dependencies=[Depends(rate_limit_connections)],
+)
+def test_connection_endpoint(
     connection_id: str,
-    x_session_id: Optional[str] = Header(default=None, alias="X-Session-ID"),
+    session_id: str = Depends(require_session_id),
 ) -> ConnectionTestResponse:
     """
     Test a saved database connection by running a simple query.
     Updates the connection's status and last_tested timestamp.
     """
-    session_id = x_session_id or "anonymous"
 
     with get_app_session() as session:
         result = session.execute(
@@ -214,23 +228,29 @@ async def test_connection_endpoint(
             raise HTTPException(status_code=404, detail="Connection not found")
 
     host, port, database, username, encrypted_pw = row
-    password = decrypt_password(encrypted_pw)
-
-    # Run the test
-    success, message, elapsed_ms = test_connection(host, port, database, username, password)
+    try:
+        password = decrypt_password(encrypted_pw)
+    except ValueError:
+        success, message, elapsed_ms = (
+            False,
+            "The saved password can no longer be decrypted. Delete and re-add this connection.",
+            0.0,
+        )
+    else:
+        success, message, elapsed_ms = test_connection(host, port, database, username, password)
 
     # Update status
     new_status = "connected" if success else "failed"
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
 
     with get_app_session() as session:
         session.execute(
             text("""
                 UPDATE database_connections
                 SET status = :status, last_tested = :now, updated_at = :now
-                WHERE id = :id
+                WHERE id = :id AND session_id = :sid
             """),
-            {"status": new_status, "now": now, "id": connection_id},
+            {"status": new_status, "now": now, "id": connection_id, "sid": session_id},
         )
 
     return ConnectionTestResponse(
@@ -242,15 +262,14 @@ async def test_connection_endpoint(
 
 
 @router.post("/connections/{connection_id}/set-default")
-async def set_default_connection(
+def set_default_connection(
     connection_id: str,
-    x_session_id: Optional[str] = Header(default=None, alias="X-Session-ID"),
+    session_id: str = Depends(require_session_id),
 ):
     """
     Set a connection as the default for the current session.
     Unsets any previously default connection.
     """
-    session_id = x_session_id or "anonymous"
 
     with get_app_session() as session:
         # Verify connection exists
@@ -269,8 +288,8 @@ async def set_default_connection(
 
         # Set the new default
         session.execute(
-            text("UPDATE database_connections SET is_default = TRUE WHERE id = :id"),
-            {"id": connection_id},
+            text("UPDATE database_connections SET is_default = TRUE WHERE id = :id AND session_id = :sid"),
+            {"id": connection_id, "sid": session_id},
         )
 
     return {"success": True, "message": "Default connection updated"}
