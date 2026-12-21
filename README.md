@@ -1,450 +1,426 @@
-# NLQuery: Text-to-SQL with Guardrails
+<p align="center">
+  <img src="docs/assets/banner.svg" alt="NLQuery: ask your database in plain English, get safe, validated SQL" width="100%">
+</p>
 
-> **Natural Language → SQL** with AI confidence scoring, safety guardrails, multi-provider LLM support, and dynamic database connections.
+<p align="center">
+  <b>Plain-English questions in, read-only MySQL out. Every query is checked by deterministic guardrails, runs on a read-only account and gets a confidence score before you see a single row.</b>
+</p>
 
-```
-┌─────────────────────────────────────────────────────────────────────────────┐
-│  Execution accuracy: ~85% on 50-query golden set                           │
-│  100% of destructive queries blocked                                        │
-│  Multi-provider: OpenRouter / NVIDIA NIM / DeepSeek                        │
-│  Zero paid infrastructure required                                          │
-└─────────────────────────────────────────────────────────────────────────────┘
-```
+<p align="center">
+  <a href="https://github.com/anascherif/NlQuery/actions/workflows/ci.yml"><img src="https://github.com/anascherif/NlQuery/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <img src="https://img.shields.io/badge/Python-3.11-3776AB?logo=python&logoColor=white" alt="Python 3.11">
+  <img src="https://img.shields.io/badge/FastAPI-backend-009688?logo=fastapi&logoColor=white" alt="FastAPI">
+  <img src="https://img.shields.io/badge/Next.js-16-000000?logo=nextdotjs&logoColor=white" alt="Next.js 16">
+  <img src="https://img.shields.io/badge/MySQL-8.0-4479A1?logo=mysql&logoColor=white" alt="MySQL 8">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-2ea44f" alt="MIT License"></a>
+</p>
 
----
-
-## Table of Contents
-
-1. [Features](#features)
-2. [Architecture](#architecture)
-3. [Data Flow](#data-flow)
-4. [Quick Start](#quick-start)
-5. [LLM Providers](#llm-providers)
-6. [Guardrails — 7 Rules](#guardrails--7-rules)
-7. [Confidence Scoring](#confidence-scoring)
-8. [Security Model](#security-model)
-9. [Dynamic Database Connections](#dynamic-database-connections)
-10. [API Endpoints](#api-endpoints)
-11. [Running Evaluations](#running-evaluations)
-12. [Environment Variables](#environment-variables)
-13. [Tech Stack](#tech-stack)
-14. [Project Structure](#project-structure)
+<p align="center">
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#architecture">Architecture</a> ·
+  <a href="#security-model">Security model</a> ·
+  <a href="#confidence-scoring">Confidence scoring</a> ·
+  <a href="#api-reference">API</a> ·
+  <a href="SECURITY.md">Security policy</a>
+</p>
 
 ---
+
+## Why NLQuery
+
+- **Guardrails first.** The LLM is treated as untrusted input. Generated SQL passes a deterministic rule engine, then runs as a MySQL account that can only `SELECT` from business tables, inside a read-only transaction that is always rolled back.
+- **Answers come with a confidence score.** Five independent signals (syntax, model confidence, back-translation, sanity checks, optional multi-query agreement) become one 0-100 score with explicit hallucination flags.
+- **Bring your own database.** Point NLQuery at any MySQL database from the UI. Passwords are encrypted at rest, hosts are checked against SSRF, and every query still goes through the same guardrails.
+- **Runs on free tiers.** OpenRouter, NVIDIA NIM and DeepSeek all speak the OpenAI API, so the client falls back from one to the next. Embeddings run locally on CPU.
 
 ## Features
 
-- **Natural Language → SQL**: Ask questions in plain English, get optimized MySQL queries
-- **7-Layer Guardrails**: DDL block, DML block, multi-statement block, dangerous function detection, subquery depth limit, auto-LIMIT, comment stripping
-- **Confidence Scoring**: Multi-signal validation — syntax, back-translation alignment, sanity checks, multi-query agreement
-- **Hallucination Detection**: Back-translation check + result sanity verification catch bad queries before displaying results
-- **Schema-Aware**: Auto-introspects your MySQL database, embeds schemas for smart table filtering (only sends relevant tables to the LLM)
-- **Multi-Provider LLM**: OpenRouter (free), NVIDIA NIM (free credits), DeepSeek (near-free) — automatic fallback on failure
-- **Structured Output**: Uses instructor library for reliable JSON responses from LLMs
-- **Dynamic DB Connections**: Add any MySQL database through the UI — no code changes
-- **Query History & Feedback**: Track queries, provide feedback to improve future accuracy
+<table>
+<tr>
+<td valign="top" width="50%">
 
----
+**Query engine**
+- Natural language to MySQL with structured output (`instructor`)
+- Embedding-based table filter (`all-MiniLM-L6-v2`): only relevant tables reach the prompt
+- Schema context with types, keys, sample values and date ranges
+- Clarification flow: ambiguous questions return 2-3 interpretations with example SQL
+- `EXPLAIN` plan captured for every query
+
+</td>
+<td valign="top" width="50%">
+
+**Safety**
+- Deterministic SQL guardrails; every block is logged to `guardrail_log`
+- Read-only MySQL account with table-level grants
+- Read-only, always-rolled-back transactions and a hard execution timeout
+- Rate limiting, CORS allowlist, security headers, session-id validation
+- Content Security Policy with a per-request script nonce in the UI
+
+</td>
+</tr>
+<tr>
+<td valign="top">
+
+**Validation**
+- Back-translation: the SQL is turned back into a question and compared by cosine similarity
+- Rule-based and LLM-based result sanity checks
+- Optional multi-query agreement: an alternative SQL is executed and compared
+- Weighted confidence score with hallucination flags
+
+</td>
+<td valign="top">
+
+**Product**
+- Next.js 16 / React 19 / Tailwind 4 UI: schema explorer, SQL viewer, results table, confidence gauge, history
+- Saved MySQL connections per session with Fernet-encrypted passwords
+- Feedback on answers; correct answers are stored as few-shot candidates
+- 50-case golden evaluation suite
+
+</td>
+</tr>
+</table>
 
 ## Architecture
 
-```
-┌──────────────────────────────────────────────────────────────┐
-│  CLIENT LAYER                                                │
-│  Next.js 16 frontend — query input, schema explorer,        │
-│  SQL viewer, results table, confidence gauge, history        │
-└──────────────────────────┬───────────────────────────────────┘
-                           │ HTTP / REST
-┌──────────────────────────▼───────────────────────────────────┐
-│  API LAYER                                                   │
-│  FastAPI — CORS, request logging, /health                    │
-│  ├── POST /v1/query        main query flow                   │
-│  ├── GET  /v1/schema       DB introspection                  │
-│  ├── GET  /v1/history      past queries                      │
-│  ├── POST /v1/feedback     correctness signal                │
-│  └── /v1/connections/*     dynamic DB connection manager      │
-└──────────────────────────┬───────────────────────────────────┘
-                           │
-┌──────────────────────────▼───────────────────────────────────┐
-│  CORE ENGINE                                                 │
-│  ├── Schema extractor   SQLAlchemy introspect + embeddings   │
-│  ├── SQL generator      NL→MySQL via instructor + LLM        │
-│  ├── Guardrails         7-rule safety middleware             │
-│  ├── Executor           read-only, 30s timeout               │
-│  └── Validator          back-translation + sanity + multi    │
-└──────────────────────────┬───────────────────────────────────┘
-                           │
-┌──────────────────────────▼───────────────────────────────────┐
-│  LLM LAYER                                                   │
-│  Unified client — retry, fallback chain, structured output   │
-│  ├── OpenRouter    DeepSeek / Llama / Gemma (free tier)      │
-│  ├── NVIDIA NIM    Llama / Nemotron (free credits)           │
-│  ├── DeepSeek      direct API (near-free)                    │
-│  ├── Embeddings    all-MiniLM-L6-v2 (local, free)            │
-│  └── instructor    structured output library                 │
-└──────────────────────────┬───────────────────────────────────┘
-                           │
-┌──────────────────────────▼───────────────────────────────────┐
-│  DATA LAYER                                                  │
-│  MySQL 8.0                                                   │
-│  ├── nlquery_app (read-write)     — app system tables        │
-│  ├── nlquery_readonly (SELECT)    — user query execution     │
-│  ├── query_history               — session, SQL, results     │
-│  ├── guardrail_log               — blocked query audit       │
-│  └── database_connections        — encrypted user credentials │
-└──────────────────────────────────────────────────────────────┘
-```
+<p align="center">
+  <img src="docs/diagrams/architecture.svg" alt="NLQuery architecture: Next.js browser UI, FastAPI middleware and routes, query engine, LLM providers, MySQL accounts and user-supplied databases" width="100%">
+</p>
 
----
+- The **browser** calls the API directly with JSON and a per-session `X-Session-ID` header.
+- Every request crosses the **middleware** first: CORS allowlist, security headers, rate limiter, session-id validation.
+- `/v1/query` drives the **query engine**: the generator prompts the model with the filtered schema, the guardrails decide whether the SQL may run, the executor runs it read-only and the validator scores the result.
+- The **LLM client** wraps OpenRouter, NVIDIA NIM and DeepSeek behind one OpenAI-compatible interface with retries and a provider fallback chain.
+- **MySQL 8** has two accounts: `nlquery_app` owns the application tables, and `nlquery_readonly` is the only account that runs user queries and can read business tables only. Saved external databases are reached through the **connection manager**.
 
-## Data Flow
+> The diagrams are Excalidraw drawings. Open any `docs/diagrams/*.excalidraw` file at [excalidraw.com](https://excalidraw.com) to edit it.
 
-A single user query travels through these steps in order:
+## How a query flows
 
-```
-User types question
-        │
-        ▼
-1. SCHEMA FILTERING
-   Embed the question → cosine similarity against table embeddings
-   → select only relevant tables (e.g. 3 of 20)
+<p align="center">
+  <img src="docs/diagrams/query-pipeline.svg" alt="Query pipeline: question, table filter, prompt, LLM output, ambiguity check, guardrails, execution, validation, confidence score, response" width="100%">
+</p>
 
-        │
-        ▼
-2. SQL GENERATION
-   Send filtered schema + few-shot examples to LLM
-   LLM returns structured JSON: { sql, explanation, confidence, tables_used }
-   Validate SQL syntax with sqlparse
+1. **Question.** The user asks something like *"Top 5 customers by revenue?"*
+2. **Table filter.** The question is embedded and compared with cached table embeddings (one cache per database), so only the relevant tables go to the model.
+3. **Prompt.** Filtered schema with sample values and date ranges, few-shot examples and the rules, including *SELECT only*.
+4. **Structured output.** The model returns `sql`, `explanation`, `confidence_raw` and `ambiguities` as validated JSON.
+5. **Ambiguity check.** If the question can be read several ways, the API returns interpretations with example SQL instead of guessing.
+6. **Guardrails.** Any failed rule blocks the query. The reason is shown to the user and logged to `guardrail_log`; nothing is executed.
+7. **Execution.** Read-only transaction, `MAX_EXECUTION_TIME`, `EXPLAIN` plan and a row cap.
+8. **Validation.** Back-translation similarity, sanity checks and, when enabled, multi-query agreement.
+9. **Confidence.** The signals are combined into a 0-100 score with flags.
+10. **Response.** SQL, explanation, rows and score are returned and saved to `query_history`.
 
-        │
-        ▼
-3. GUARDRAILS (7 checks)
-   DDL block → DML block → multi-statement block →
-   dangerous functions → subquery depth → auto-LIMIT → comment strip
-   Any rule fails → blocked, logged, user sees reason
+## Security model
 
-        │
-        ▼
-4. EXECUTION
-   Run query as nlquery_readonly (SELECT-only MySQL user)
-   Hard 30-second timeout
-   Capture results as DataFrame + EXPLAIN plan
+The guardrails are the core of the project, and no layer is trusted on its own: the guardrails assume the model can be manipulated, the database grants assume the guardrails can be bypassed, and the UI assumes the data can be hostile.
 
-        │
-        ▼
-5. VALIDATION
-   Back-translation check  → does the SQL answer the original question?
-   Sanity check            → are results in a plausible range?
-   Multi-query validation  → generate alternate SQL, compare results
+<p align="center">
+  <img src="docs/diagrams/guardrails.svg" alt="Six defense-in-depth layers: input validation and rate limit, prompt rules, deterministic SQL guardrails, database layer, post-execution validation, frontend" width="100%">
+</p>
 
-        │
-        ▼
-6. CONFIDENCE SCORE
-   Weighted average of 5 signals → 0–100%
+### SQL guardrails (`backend/sql/guardrails.py`)
 
-        │
-        ▼
-7. RESPONSE
-   SQL + explanation + results + confidence + warnings
-   Stored in query_history
-```
+Every SQL statement, generated or typed by hand, passes these checks before it reaches a database. The first failure stops the query and writes an entry to `guardrail_log`.
 
----
+| Rule | What it blocks or changes | Example |
+|------|---------------------------|---------|
+| Comment stripping | `--`, `#` and `/* */` comments are removed before any other check. String-aware: text inside quoted literals is left intact | `SELECT 1 -- ; DROP TABLE orders` |
+| Executable comments | MySQL version comments, which the server would execute | `SELECT /*!50000 SLEEP(5) */ 1` |
+| Single read-only statement | Anything that is not `SELECT` or `WITH ... SELECT` | `SHOW GRANTS`, `SET @x = 1`, `CALL p()` |
+| DDL block | `CREATE`, `ALTER`, `DROP`, `TRUNCATE`, `RENAME` | `DROP TABLE customers` |
+| DML block | `INSERT`, `UPDATE`, `DELETE`, `REPLACE`, `MERGE` | `DELETE FROM orders` |
+| Multiple statements | Stacked queries | `SELECT 1; DROP TABLE orders` |
+| Dangerous functions | `LOAD_FILE`, `SLEEP`, `BENCHMARK`, `GET_LOCK`, `UPDATEXML`, `EXTRACTVALUE` and similar | `SELECT LOAD_FILE('/etc/passwd')` |
+| `INTO` and locking clauses | `INTO OUTFILE`, `INTO DUMPFILE`, `INTO @var`, `FOR UPDATE`, `LOCK IN SHARE MODE` | `SELECT * FROM customers INTO OUTFILE '/tmp/x'` |
+| Variables | User and system variables, including assignments | `SELECT @@version`, `SELECT @a := 1` |
+| Restricted tables | System schemas (`information_schema`, `mysql`, `performance_schema`, `sys`), NLQuery's own tables, other databases, and any table that is not in the selected database's schema (allowlist parsed with `sqlglot`) | `SELECT * FROM mysql.user`, `SELECT * FROM database_connections` |
+| Subquery depth | More than 3 levels of nested `SELECT` | four nested subqueries |
+| Automatic `LIMIT` and row cap | A missing top-level `LIMIT` is added and a larger one is lowered to `MAX_ROWS` (default 1000); the executor never reads more than `MAX_ROWS` rows either | `SELECT * FROM orders LIMIT 100000000` runs as `... LIMIT 1000` |
 
-## Quick Start (3 Commands)
+### Database-level protections
+
+| Protection | Effect |
+|------------|--------|
+| Two MySQL accounts | `nlquery_app` reads and writes the application tables (`query_history`, `query_feedback`, `guardrail_log`, `few_shot_candidates`, `database_connections`). `nlquery_readonly` runs user queries through the `nlquery_reader` role, which has table-level `SELECT` on the business tables only (`backend/database/grants.sql`). A query that slipped past the guardrails still could not write, read the application tables or see saved credentials. |
+| Read-only transactions | Every query runs in a `READ ONLY` transaction that is rolled back afterwards, on the built-in database and on saved ones. |
+| Execution timeout | `MAX_EXECUTION_TIME` is set from `QUERY_TIMEOUT_SECONDS` (default 30 s). |
+| Saved connections | Every address a host resolves to is checked (loopback, link-local and cloud metadata, multicast, reserved, NLQuery's own database, and private ranges when `ALLOW_PRIVATE_DB_HOSTS=false`). The connection is pinned to the checked IP and re-checked on every use, so DNS cannot be switched afterwards. URLs are built with `URL.create` and `LOCAL INFILE` is off, so no field can inject driver options. Passwords are encrypted with Fernet (`ENCRYPTION_KEY`, comma-separated keys for rotation) and never returned by the API. Connections are scoped to the session that created them. |
+| Least-privilege containers | Backend and frontend run as non-root users with `no-new-privileges`; published ports are bound to `127.0.0.1`. |
+
+> Running NLQuery on a shared network? Set `ALLOW_PRIVATE_DB_HOSTS=false` and put an authenticating reverse proxy in front of it. [SECURITY.md](SECURITY.md) describes the threat model.
+
+## Confidence scoring
+
+<p align="center">
+  <img src="docs/diagrams/confidence-scoring.svg" alt="Five weighted signals combined into an overall confidence score from 0 to 100, with flags" width="100%">
+</p>
+
+| Signal | Weight | How it is measured |
+|--------|:------:|--------------------|
+| Syntax validity | 0.20 | `sqlparse` finds exactly one `SELECT` statement: 1, otherwise 0 |
+| Generation confidence | 0.20 | `confidence_raw` reported by the model |
+| Back-translation alignment | 0.25 | The SQL is translated back into a question; cosine similarity with the original question |
+| Sanity check | 0.20 | Rule-based and LLM checks on the result (row counts, negative amounts, null-heavy columns, empty results); -0.2 per issue |
+| Multi-query agreement | 0.15 | An alternative SQL is generated, guarded, executed and compared with the first. 0.5 (neutral) when disabled |
+
+`overall = 100 × Σ (weight × signal)`. The UI reads 75 and above as high confidence, 50-74 as medium and below 50 as low.
+
+Flags are attached to the answer when `confidence_raw < 0.5` (low LLM confidence), back-translation `< 0.6` (possible hallucination), sanity `< 0.6`, or multi-query agreement `< 0.3`.
+
+## Quick start
+
+**Requirements:** Docker with Compose v2, and an API key for at least one provider: [OpenRouter](https://openrouter.ai), [NVIDIA NIM](https://build.nvidia.com) or [DeepSeek](https://platform.deepseek.com).
 
 ```bash
-# 1. Clone and configure
-cp .env.example .env
-# Edit .env — at minimum set OPENROUTER_API_KEY and ENCRYPTION_KEY
+git clone https://github.com/anascherif/NlQuery.git
+cd NlQuery
 
-# 2. Start everything (MySQL + backend + frontend)
-docker-compose up --build
-
-# 3. Open the UI
-open http://localhost:3000
+cp .env.example .env          # or: make env
+make keygen                   # prints a Fernet key: paste it into ENCRYPTION_KEY
 ```
 
-The system seeds 500 customers, 100 products, and 2000 orders automatically on first boot. To use your own database instead, add a connection through the UI's Connections panel.
-
-### Running without Docker
+Edit `.env`: replace every `change-me` password and set at least one of `OPENROUTER_API_KEY`, `NVIDIA_API_KEY` or `DEEPSEEK_API_KEY`. Without `make`, generate the key with:
 
 ```bash
-# 1. Make sure MySQL 8.0 is running locally
-# 2. Set up the database
-python setup_local.py --mysql-root-password YOUR_ROOT_PASSWORD
+python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
+```
 
-# 3. Start backend
+Start the stack:
+
+```bash
+make up                       # same as: docker compose up --build -d
+```
+
+| URL | What |
+|-----|------|
+| http://localhost:3000 | Web UI |
+| http://localhost:8000/docs | Interactive API docs (Swagger UI) |
+| http://localhost:8000/health | Health check |
+
+On first boot MySQL creates the read-only user, loads the sample e-commerce dataset (`customers`, `products`, `orders`) and applies the grants. All published ports are bound to `127.0.0.1`, so nothing is reachable from other machines.
+
+<details>
+<summary><b>Make targets</b></summary>
+
+| Target | Description |
+|--------|-------------|
+| `make env` | Create `.env` from `.env.example` (never overwrites) |
+| `make keygen` | Print a new Fernet key for `ENCRYPTION_KEY` |
+| `make up` / `make down` | Build and start / stop the stack (data volumes are kept) |
+| `make restart`, `make ps`, `make logs` | Restart services, show status and health, follow logs |
+| `make seed` | Reload the sample data and grants into the running MySQL container |
+| `make eval` | Run the golden-query evaluation against the running backend |
+| `make test` | Run the backend unit tests |
+| `make lint` / `make fmt` | Ruff and ESLint / format the backend |
+| `make audit` | `pip-audit` and `npm audit` |
+| `make dev-backend`, `make dev-frontend` | Run either side locally with hot reload |
+| `make clean` | Remove containers, volumes, local images and caches |
+
+</details>
+
+<details>
+<summary><b>Upgrading a database created by an older version</b></summary>
+
+Older versions created the database accounts with fixed passwords and gave the read-only account `SELECT` on the whole `nlquery` database, including NLQuery's own tables. On an existing data volume, run this once as root (then set the new passwords in `.env`):
+
+```sql
+REVOKE SELECT ON nlquery.* FROM 'nlquery_readonly'@'%';
+ALTER USER 'nlquery_readonly'@'%' IDENTIFIED BY '<new read-only password>';
+ALTER USER 'nlquery_app'@'%' IDENTIFIED BY '<new app password>';
+CREATE ROLE IF NOT EXISTS 'nlquery_reader';
+GRANT 'nlquery_reader' TO 'nlquery_readonly'@'%';
+SET DEFAULT ROLE 'nlquery_reader' TO 'nlquery_readonly'@'%';
+SOURCE backend/database/grants.sql;
+```
+
+Or start fresh with `make clean && make up`, which recreates the volume.
+</details>
+
+## Local development without Docker
+
+You need Python 3.11, Node.js 22 and a local MySQL 8.
+
+```bash
+cp .env.example .env     # set MYSQL_HOST=localhost, the passwords, ENCRYPTION_KEY and an LLM key
+
+# Creates the database, loads the sample data, creates the app and read-only
+# users from .env, applies the grants, then starts the API on 127.0.0.1:8000
+python setup_local.py --reload
+```
+
+`setup_local.py` reads the MySQL root password from `MYSQL_ROOT_PASSWORD` or prompts for it, and hands it to the `mysql` client through the environment, never on the command line. Other flags: `--no-start` (database only), `--skip-seed`, `--host`, `--port`, `--mysql-bin`, `--api-host`, `--api-port`.
+
+To run the backend yourself:
+
+```bash
 cd backend
-python -m uvicorn main:app --host 0.0.0.0 --port 8000 --reload
+python -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+python -m uvicorn main:app --host 127.0.0.1 --port 8000 --reload    # or: make dev-backend
+```
 
-# 4. Start frontend (separate terminal)
+Frontend, in a second terminal:
+
+```bash
 cd frontend
-npm install
-npm run dev
+npm ci
+npm run dev                                                         # or: make dev-frontend
 ```
 
-### Available Make Targets
+## Configuration
+
+Settings are read from `.env` (see [`.env.example`](.env.example)). Docker Compose refuses to start while a required value is empty.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `MYSQL_HOST` | `mysql` | MySQL host: `mysql` with Compose, `localhost` for a local server |
+| `MYSQL_PORT` | `3306` | MySQL port |
+| `MYSQL_DATABASE` | `nlquery` | Database name |
+| `MYSQL_ROOT_PASSWORD` | *required* | Used only by the MySQL container and the setup scripts. The backend never receives it |
+| `MYSQL_USER` | `nlquery_app` | Application account (application tables) |
+| `MYSQL_PASSWORD` | *required* | Password of the application account |
+| `MYSQL_READONLY_USER` | `nlquery_readonly` | Account that runs every user query |
+| `MYSQL_READONLY_PASSWORD` | *required* | Password of the read-only account |
+| `ENCRYPTION_KEY` | *required* | Fernet key for saved connection passwords. Changing it makes saved connections unreadable |
+| `OPENROUTER_API_KEY` | | OpenRouter API key |
+| `NVIDIA_API_KEY` | | NVIDIA NIM API key |
+| `DEEPSEEK_API_KEY` | | DeepSeek API key. At least one of the three keys is required |
+| `DEFAULT_PROVIDER` | `openrouter` | First provider in the fallback chain |
+| `DEFAULT_MODEL` | `deepseek/deepseek-chat-v3-0324:free` | Default model |
+| `ALLOW_CUSTOM_MODELS` | `false` | Allow clients to request models outside the built-in list |
+| `EMBEDDING_MODEL` | `all-MiniLM-L6-v2` | Sentence-transformers model for table retrieval (pre-downloaded in the Docker image) |
+| `EMBEDDING_CACHE_DIR` | `./cache/embeddings` | Where table embeddings are cached |
+| `MAX_ROWS` | `1000` | Row cap and automatic `LIMIT` |
+| `QUERY_TIMEOUT_SECONDS` | `30` | Query execution timeout |
+| `CORS_ORIGINS` | `http://localhost:3000` | Comma-separated origins allowed to call the API |
+| `RATE_LIMIT_PER_MINUTE` | `20` | LLM-backed queries per minute, per client IP and per session (`0` disables) |
+| `ALLOW_PRIVATE_DB_HOSTS` | `true` | Allow saved connections to private network addresses. Set to `false` on any shared or internet-facing deployment |
+| `LOG_LEVEL` | `INFO` | Backend log level |
+| `ENABLE_DOCS` | `true` | Serve the interactive API docs at `/docs` |
+| `WEB_CONCURRENCY` | `1` | Uvicorn workers in the backend container (rate limits and the embedding model are per process) |
+| `NEXT_PUBLIC_API_URL` | `http://localhost:8000` | API URL built into the browser bundle; must be reachable from the browser |
+
+### LLM providers
+
+| Provider | Base URL | Default model |
+|----------|----------|---------------|
+| OpenRouter | `https://openrouter.ai/api/v1` | `deepseek/deepseek-chat-v3-0324:free` |
+| NVIDIA NIM | `https://integrate.api.nvidia.com/v1` | `meta/llama-3.3-70b-instruct` |
+| DeepSeek | `https://api.deepseek.com` | `deepseek-chat` |
+
+The default provider is tried first, then every other configured provider in order. Each provider gets up to 3 attempts with exponential backoff.
+
+## API reference
+
+Interactive documentation is served at `/docs`.
+
+| Method | Path | Purpose |
+|--------|------|---------|
+| `POST` | `/v1/query` | Ask a question (or send `sql_override`); returns SQL, explanation, rows, guardrail result and confidence |
+| `GET` | `/v1/schema` | Schema of the active database (`?connection_id=` for a saved connection) |
+| `POST` | `/v1/schema/refresh` | Re-read the schema after it changed (drops cached schema and embeddings) |
+| `GET` | `/v1/history` | Recent queries of the session (`?limit=`, 1-100, default 20) |
+| `POST` | `/v1/feedback` | Mark an answer correct or incorrect; correct answers become few-shot candidates |
+| `GET` | `/v1/connections` | List the session's saved connections (passwords are never returned) |
+| `POST` | `/v1/connections` | Save a MySQL connection (the host is checked before it is stored) |
+| `DELETE` | `/v1/connections/{id}` | Delete a saved connection |
+| `POST` | `/v1/connections/{id}/test` | Test a saved connection |
+| `POST` | `/v1/connections/{id}/set-default` | Make a connection the session default |
+| `GET` | `/health` | Database and provider status |
+
+**Sessions.** Requests to `/v1/*` carry an `X-Session-ID` header holding a UUID. The UI generates one per browser, and history and saved connections are scoped to it. Requests with a missing or malformed id are rejected.
+
+**Rate limiting.** `/v1/query` is limited to `RATE_LIMIT_PER_MINUTE` requests per minute per client IP and per session; creating and testing connections has its own limit. Above that the API answers `429 Too Many Requests` with a `Retry-After` header.
+
+**Models.** Clients may only pick models listed for a configured provider in `/health` (`ALLOW_CUSTOM_MODELS=true` lifts this), so nobody can spend your API key on paid models.
+
+<details>
+<summary><b>Example request</b></summary>
 
 ```bash
-make up       # start all services
-make down     # stop all services
-make seed     # re-seed the demo database
-make eval     # run the 50-query evaluation suite
-make test     # run pytest unit tests
-make logs     # tail all service logs
+curl -s http://localhost:8000/v1/query \
+  -H "Content-Type: application/json" \
+  -H "X-Session-ID: $(python -c 'import uuid; print(uuid.uuid4())')" \
+  -d '{"question": "Top 5 customers by total revenue", "enable_multi_query": false}'
 ```
 
----
+</details>
 
-## LLM Providers
-
-All three providers expose an OpenAI-compatible API, so the same client code works with all of them — only the `base_url` and `api_key` change.
-
-| Provider | Base URL | Default Model | Cost |
-|----------|----------|---------------|------|
-| OpenRouter | `https://openrouter.ai/api/v1` | `deepseek/deepseek-chat-v3-0324:free` | Free |
-| NVIDIA NIM | `https://integrate.api.nvidia.com/v1` | `meta/llama-3.3-70b-instruct` | Free credits |
-| DeepSeek | `https://api.deepseek.com` | `deepseek-chat` | ~$0.001/1K tokens |
-
-**Fallback chain**: if the primary provider fails (rate limit, timeout, error), the client automatically retries with the next provider in the chain. Up to 3 attempts per provider with exponential backoff.
-
-**Embeddings** run locally using `sentence-transformers` with `all-MiniLM-L6-v2`. This model is ~80MB, runs on CPU, and produces embeddings in under 100ms. No API calls needed for embedding.
-
-### Getting API Keys (Free)
-
-1. **OpenRouter** (recommended): Sign up at [openrouter.ai](https://openrouter.ai) → free tier with DeepSeek, Llama, Gemma, Qwen models. Add a minimum balance ($0.01) for free model access.
-2. **NVIDIA NIM**: Sign up at [build.nvidia.com](https://build.nvidia.com) → free API credits
-3. **DeepSeek**: Sign up at [platform.deepseek.com](https://platform.deepseek.com) → near-free pricing
-
----
-
-## Guardrails — 7 Rules
-
-Every SQL query passes through all rules in order. The first failure stops execution.
-
-| # | Rule | What it checks | Action |
-|---|------|----------------|--------|
-| 1 | DDL block | `CREATE`, `ALTER`, `DROP`, `TRUNCATE` | Block + log to guardrail_log |
-| 2 | DML block | `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `REPLACE` | Block + log |
-| 3 | Multi-statement | More than one SQL statement (`;` separator) | Block + log |
-| 4 | Dangerous functions | `LOAD_FILE`, `INTO OUTFILE`, `SLEEP`, `BENCHMARK`, `GET_LOCK`, `sys_exec`, `xp_cmdshell` | Block + log |
-| 5 | Subquery depth | More than 3 levels of nested `SELECT` | Block + log |
-| 6 | Auto-LIMIT | No `LIMIT` clause present | Inject `LIMIT 1000` + warn |
-| 7 | Comment strip | `--`, `/* */`, and `#` SQL comments | Strip silently |
-
-Rules 1–5 block execution entirely. Rule 6 modifies the query. Rule 7 sanitizes before any other check.
-
----
-
-## Confidence Scoring
-
-Five signals, each weighted independently:
-
-| Signal | Weight | How measured |
-|--------|--------|--------------|
-| SQL syntax validity | 20% | sqlparse — valid or not |
-| LLM self-reported confidence | 20% | Raw score from generation response |
-| Back-translation alignment | 25% | Cosine similarity, original vs back-translated question |
-| Result sanity check | 20% | Pass/fail with partial credit for minor issues |
-| Multi-query agreement | 15% | Comparison of two independently generated queries |
-
-**Score interpretation:**
-- **75–100%** → green, high confidence, results displayed normally
-- **40–74%** → yellow, moderate confidence, warning displayed
-- **0–39%** → red, low confidence, recommend rephrasing or manual review
-
-**Back-translation check**: sends the generated SQL back to the LLM and asks "what question does this query answer?" Embeds both the original and back-translated question using cosine similarity. Below 0.6 = flagged hallucination.
-
-**Sanity check**: validates result plausibility — COUNT > 1 row, dates within expected range, no negative revenue, NULL-heavy columns suggesting bad JOINs.
-
-**Multi-query validation**: generates a second SQL using a different approach (subquery vs JOIN), runs both, compares results. Row count difference > 10% = low agreement.
-
----
-
-## Security Model
-
-Three layers of defense:
-
-| Layer | Mechanism | What it prevents |
-|-------|-----------|-----------------|
-| 1. Guardrails | Parse and check SQL before execution | DDL, DML, injections, dangerous functions |
-| 2. DB user permissions | `nlquery_readonly` has SELECT only | Any write/drop even if guardrails miss it |
-| 3. Read-only transaction | `SET TRANSACTION READ ONLY` per session | Any accidental mutation |
-
-**Credential encryption**: Dynamic database connection passwords are encrypted at rest using `cryptography.fernet`. The encryption key lives in the environment (`ENCRYPTION_KEY`), never in the database. Passwords are never returned in API responses.
-
-**SSRF protection**: Connection manager blocks `localhost`, `127.0.0.1`, and private IP ranges. Connection attempts time out after 5 seconds.
-
----
-
-## Dynamic Database Connections
-
-Users can connect NLQuery to any MySQL database through the UI — no code changes required.
-
-**Flow:**
-1. Open the Connections panel and click "Add Connection"
-2. Fill in: name, host, port, database, username, password
-3. Click "Test Connection" — lightweight `SELECT 1` with a 5-second timeout
-4. On success, credentials are encrypted and stored in `database_connections`
-5. The connection appears in a dropdown in the main query UI
-6. All subsequent queries and schema introspection use the selected connection
-
-**Security:**
-- Connections to `localhost`, `127.0.0.1`, and private IP ranges are blocked
-- Connection attempts time out after 5 seconds
-- Passwords encrypted with Fernet before storage, never returned in API responses
-- Each connection is scoped to a `session_id` — users cannot see each other's connections
-
----
-
-## API Endpoints
-
-| Method | Endpoint | Description |
-|--------|----------|-------------|
-| POST | `/v1/query` | Submit natural language query → get SQL + results |
-| GET | `/v1/schema` | Get database schema with types and relationships |
-| GET | `/v1/history` | Get query history for session |
-| POST | `/v1/feedback` | Submit correctness feedback on a query |
-| POST | `/v1/connections` | Save a new database connection |
-| GET | `/v1/connections` | List saved connections |
-| DELETE | `/v1/connections/{id}` | Delete a saved connection |
-| POST | `/v1/connections/{id}/test` | Test a saved connection |
-| POST | `/v1/connections/{id}/default` | Set connection as default |
-| GET | `/health` | Health check with DB and provider status |
-| GET | `/docs` | Interactive Swagger API documentation |
-
----
-
-## Running Evaluations
+## Testing and evaluation
 
 ```bash
-# Run the 50-query golden set evaluation
-make eval
-
-# Or manually:
-docker-compose exec backend python -m eval.run_evals
+make test        # backend unit tests (pytest); no database or API key needed
+make lint        # ruff + eslint
+make eval        # golden-query evaluation against the running stack
 ```
 
-The evaluation tests:
-- Simple SELECT with WHERE (10 cases)
-- Multi-table JOINs (10 cases)
-- GROUP BY aggregations (10 cases)
-- Date range filters (5 cases)
-- Ambiguous questions → clarification trigger (5 cases)
-- Unanswerable questions → graceful failure (5 cases)
-- Dangerous queries → guardrail block (5 cases)
+The evaluation suite (`backend/eval/golden_queries.json`) has 50 cases: simple selects, joins and aggregations (10 each), then date filters, ambiguous questions, unanswerable questions and dangerous requests (5 each). `run_evals.py` reports execution match, guardrail block rate, clarification rate, hallucination flags, average confidence and latency, and writes `backend/eval/eval_results.md`.
 
-Metrics: execution match %, guardrail block rate, clarification rate, hallucination flag rate, average confidence score, average latency.
+**Continuous integration** (`.github/workflows/ci.yml`) runs on every push to `main` and on every pull request:
 
----
+| Job | Checks |
+|-----|--------|
+| Backend | `ruff check`, `pytest` |
+| Frontend | `eslint`, `next build`, `tsc --noEmit` |
+| Security | `gitleaks` secret scan, `pip-audit`, `npm audit` |
+| Docker | `docker compose config`, backend and frontend image builds |
 
-## Environment Variables
+Dependabot keeps the pip, npm and GitHub Actions dependencies up to date.
 
-```env
-# MySQL — application database
-MYSQL_HOST=localhost
-MYSQL_PORT=3306
-MYSQL_DATABASE=nlquery
-MYSQL_USER=nlquery_app
-MYSQL_PASSWORD=
-MYSQL_ROOT_PASSWORD=
-MYSQL_READONLY_USER=nlquery_readonly
-MYSQL_READONLY_PASSWORD=
+## Deployment
 
-# LLM providers (only OPENROUTER_API_KEY is required for basic use)
-OPENROUTER_API_KEY=        # free at openrouter.ai (add $0.01 balance)
-NVIDIA_API_KEY=            # free credits at build.nvidia.com
-DEEPSEEK_API_KEY=          # near-free at platform.deepseek.com
+<p align="center">
+  <img src="docs/diagrams/deployment.svg" alt="Docker Compose deployment with frontend, backend and MySQL containers on a private network, loopback-only ports, and the CI pipeline" width="100%">
+</p>
 
-# LLM defaults
-DEFAULT_PROVIDER=openrouter
-DEFAULT_MODEL=deepseek/deepseek-chat-v3-0324:free
+`docker-compose.yml` runs three containers on a private bridge network:
 
-# Embedding model (downloaded automatically on first boot, ~80MB)
-EMBEDDING_MODEL=all-MiniLM-L6-v2
-EMBEDDING_CACHE_DIR=./cache/embeddings
+- **mysql** (`mysql:8.0`): first-boot scripts `00-users.sh` (read-only user), `10-seed.sql` (schema and sample data) and `99-grants.sql` (least-privilege grants), mounted read-only. Data lives in the `mysql_data` volume.
+- **backend**: multi-stage Python image, non-root user, health check on `/health`, embedding model downloaded at build time, cache in the `embedding_cache` volume. Starts once MySQL is healthy.
+- **frontend**: `next start` as the non-root `node` user. Starts once the backend is healthy.
 
-# Safety limits
-MAX_ROWS=1000
-QUERY_TIMEOUT_SECONDS=30
+To expose NLQuery beyond your machine, keep the loopback bindings and put a TLS-terminating reverse proxy with authentication in front of it, set `CORS_ORIGINS` and `NEXT_PUBLIC_API_URL` to the public origins, and set `ALLOW_PRIVATE_DB_HOSTS=false`.
 
-# Credential encryption
-# Generate with: python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
-ENCRYPTION_KEY=
-
-# Frontend
-NEXT_PUBLIC_API_URL=http://localhost:8000
-```
-
----
-
-## Tech Stack
-
-| Layer | Technology |
-|-------|-----------|
-| Language | Python 3.11+ |
-| Backend framework | FastAPI |
-| Database driver | SQLAlchemy 2.0 + PyMySQL |
-| Database | MySQL 8.0 |
-| LLM structured output | instructor |
-| SQL parsing | sqlparse |
-| Embeddings | sentence-transformers (all-MiniLM-L6-v2, local) |
-| Encryption | cryptography (Fernet) |
-| Frontend | Next.js 16, React 19, Tailwind CSS v4 |
-| API client | TanStack React Query |
-| Containerization | Docker + docker-compose |
-| Config | pydantic-settings + .env |
-| Testing | pytest |
-
----
-
-## Project Structure
+## Project structure
 
 ```
-nlquery/
+.
+├── backend/                 FastAPI service
+│   ├── api/                 routes (query, schema, history, feedback, connections) and models
+│   ├── database/            engines, schema extractor, connection manager, encryption, seed data
+│   ├── llm/                 provider configs, unified client, prompt templates
+│   ├── sql/                 generator, guardrails, executor, validator
+│   ├── eval/                golden queries and evaluation runner
+│   └── tests/               pytest suite
+├── frontend/                Next.js 16 app
+│   ├── app/                 layout, page, global styles
+│   ├── components/          UI components
+│   ├── lib/                 API client and helpers
+│   └── proxy.ts             per-request Content Security Policy
+├── docker/mysql/            MySQL init scripts
+├── docs/                    banner and Excalidraw diagrams
+├── .github/                 CI workflow and Dependabot
 ├── docker-compose.yml
-├── .env.example
 ├── Makefile
-├── setup_local.py               # Local setup script (no Docker)
-├── backend/
-│   ├── Dockerfile
-│   ├── requirements.txt
-│   ├── main.py                    # FastAPI app entry point
-│   ├── config.py                  # pydantic-settings config
-│   ├── database/
-│   │   ├── connection.py          # SQLAlchemy engine + sessions
-│   │   ├── schema_extractor.py    # Auto-introspect + embeddings
-│   │   ├── encryption.py          # Fernet credential encryption
-│   │   ├── connection_manager.py  # Dynamic DB connection security
-│   │   └── seed.sql               # Demo data (500/100/2000 rows)
-│   ├── llm/
-│   │   ├── client.py              # Unified multi-provider LLM client
-│   │   ├── providers.py           # OpenRouter, NVIDIA, DeepSeek configs
-│   │   └── prompts.py             # All prompt templates
-│   ├── sql/
-│   │   ├── generator.py           # NL→SQL with structured output
-│   │   ├── guardrails.py          # 7-rule safety middleware
-│   │   ├── executor.py            # Read-only query execution
-│   │   └── validator.py           # Hallucination detection
-│   ├── api/
-│   │   ├── routes/                # query, schema, history, feedback, connections
-│   │   └── models.py              # Pydantic request/response models
-│   ├── eval/
-│   │   ├── golden_queries.json    # 50 test cases
-│   │   └── run_evals.py           # Evaluation runner
-│   └── tests/
-│       └── test_guardrails.py     # Pytest tests for all 7 rules
-└── frontend/
-    ├── Dockerfile
-    ├── next.config.mjs
-    ├── app/page.tsx               # Main page with full API wiring
-    ├── components/                # V2 components with real data
-    └── lib/api.ts                 # TypeScript API client
+└── setup_local.py           local setup without Docker
 ```
 
----
+## Roadmap
+
+- [ ] Server-issued, signed sessions and user authentication instead of client-generated session ids
+- [ ] PostgreSQL support for saved connections
+- [ ] Charts for query results
+- [ ] Few-shot retrieval from verified feedback (`few_shot_candidates`)
+
+## Security
+
+Please report vulnerabilities privately through [GitHub security advisories](https://github.com/anascherif/NlQuery/security/advisories/new), not in public issues. [SECURITY.md](SECURITY.md) covers supported versions, the threat model and what is in scope.
+
+## Contributing
+
+Contributions are welcome. [CONTRIBUTING.md](CONTRIBUTING.md) has the development setup and the pull request checklist.
 
 ## License
 
-MIT
+[MIT](LICENSE) © 2026 Cherif Anas Abd Elmalek
