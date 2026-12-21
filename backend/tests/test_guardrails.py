@@ -1,30 +1,23 @@
 """
 Guardrail Tests
 
-Tests for all 7 guardrail rules to ensure safety middleware
-blocks dangerous queries and properly modifies safe ones.
+Tests for every guardrail rule: dangerous queries must be blocked and safe
+ones must pass, with the row limit applied. No database is needed.
 """
 
-import sys
-import os
-from unittest.mock import patch, MagicMock
+import pytest
 
-# Mock the database connection before importing guardrails
-with patch.dict(os.environ, {
-    "MYSQL_HOST": "localhost",
-    "MYSQL_PASSWORD": "test",
-    "MYSQL_READONLY_PASSWORD": "test",
-}):
-    # Mock the get_app_session to avoid real DB calls in tests
-    mock_session = MagicMock()
-    mock_session.__enter__ = MagicMock(return_value=MagicMock())
-    mock_session.__exit__ = MagicMock(return_value=False)
+from sql.guardrails import SQLGuardrails
 
-    with patch("database.connection.get_app_session", return_value=mock_session):
-        from sql.guardrails import SQLGuardrails
+# log_blocked=False: blocked queries are not written to guardrail_log in tests
+guardrails = SQLGuardrails(max_rows=1000, log_blocked=False)
+
+ALLOWED = {"customers", "orders", "products"}
 
 
-guardrails = SQLGuardrails()
+def check(sql: str):
+    """Check with the table allowlist of the sample database."""
+    return guardrails.check(sql, allowed_tables=ALLOWED, database_name="nlquery")
 
 
 class TestRule1DDLBlock:
@@ -193,3 +186,162 @@ class TestRule7CommentStrip:
         result = guardrails.check("SELECT id, name, email FROM customers WHERE country = 'US' ORDER BY name")
         assert result.passed
         assert result.blocked_reason is None
+
+
+class TestCommentHandling:
+    """Comments are stripped without corrupting string literals."""
+
+    def test_hash_inside_string_preserved(self):
+        result = check("SELECT * FROM customers WHERE name LIKE '%#%'")
+        assert result.passed
+        assert "'%#%'" in result.modified_sql
+
+    def test_dashes_inside_string_preserved(self):
+        result = check("SELECT * FROM customers WHERE name = 'a--b'")
+        assert result.passed
+        assert "'a--b'" in result.modified_sql
+
+    @pytest.mark.parametrize("sql", [
+        "SELECT name FROM customers /*!50000 WHERE SLEEP(30)=0 */",
+        "SELECT /*+ MAX_EXECUTION_TIME(1) */ * FROM customers",
+        "SELECT name FROM customers /*! UNION SELECT user FROM mysql.user */",
+    ])
+    def test_executable_comments_blocked(self, sql):
+        result = check(sql)
+        assert not result.passed
+        assert "executable_comment" in result.rules_applied
+
+
+class TestReadOnlyStatement:
+    """Only SELECT / WITH statements may run (allowlist, not denylist)."""
+
+    @pytest.mark.parametrize("sql", [
+        "SET SESSION transaction_read_only=0, @x='LIMIT'",
+        "SET PASSWORD = 'LIMIT'",
+        "TABLE customers",
+        "VALUES ROW(1)",
+        "HANDLER customers OPEN",
+        "CALL some_procedure()",
+        "SHOW TABLES",
+        "DO 1",
+        "KILL 42",
+        "LOCK TABLES customers READ",
+        "GRANT SELECT ON *.* TO 'x'@'%'",
+        "FLUSH PRIVILEGES",
+    ])
+    def test_non_select_blocked(self, sql):
+        assert not check(sql).passed
+
+    def test_cte_allowed(self):
+        result = check("WITH t AS (SELECT id FROM customers) SELECT * FROM t")
+        assert result.passed
+
+    def test_union_allowed(self):
+        result = check("(SELECT id FROM customers) UNION (SELECT id FROM orders)")
+        assert result.passed
+
+
+class TestIntoLockingVariables:
+    @pytest.mark.parametrize("sql,rule", [
+        ("SELECT id INTO @x FROM customers", "into_clause"),
+        ("SELECT * FROM customers FOR UPDATE", "locking_clause"),
+        ("SELECT * FROM customers FOR SHARE", "locking_clause"),
+        ("SELECT * FROM customers LOCK IN SHARE MODE", "locking_clause"),
+        ("SELECT @@version", "variable_use"),
+        ("SELECT @a := 1", "variable_use"),
+    ])
+    def test_blocked(self, sql, rule):
+        result = check(sql)
+        assert not result.passed
+        assert rule in result.rules_applied
+
+    def test_at_sign_inside_string_allowed(self):
+        assert check("SELECT * FROM customers WHERE email LIKE '%@gmail.com'").passed
+
+
+class TestRestrictedTables:
+    """System schemas, NLQuery's own tables and unknown tables are blocked."""
+
+    @pytest.mark.parametrize("sql", [
+        "SELECT session_id, encrypted_password FROM database_connections",
+        "SELECT session_id, question FROM query_history",
+        "SELECT * FROM guardrail_log",
+        "SELECT * FROM query_feedback",
+        "SELECT * FROM few_shot_candidates",
+        "SELECT ID, INFO FROM information_schema.PROCESSLIST",
+        "SELECT * FROM performance_schema.session_variables",
+        "SELECT user, authentication_string FROM mysql.user",
+        "SELECT * FROM sys.version",
+        "SELECT * FROM otherdb.customers",
+        "SELECT * FROM secret_table",
+        "SELECT * FROM customers WHERE id IN (SELECT 1 FROM query_history)",
+    ])
+    def test_blocked(self, sql):
+        result = check(sql)
+        assert not result.passed
+        assert "restricted_table" in result.rules_applied
+
+    def test_qualified_with_own_database_allowed(self):
+        assert check("SELECT * FROM nlquery.customers").passed
+
+    def test_system_tables_blocked_without_allowlist(self):
+        assert not guardrails.check("SELECT * FROM database_connections").passed
+
+
+class TestRowLimit:
+    def test_large_limit_capped(self):
+        result = check("SELECT * FROM orders LIMIT 100000000")
+        assert result.passed
+        assert result.modified_sql.endswith("LIMIT 1000")
+        assert "row_cap" in result.rules_applied
+
+    def test_offset_comma_limit_capped(self):
+        result = check("SELECT * FROM orders LIMIT 5, 100000000")
+        assert result.modified_sql.endswith("LIMIT 5, 1000")
+
+    def test_limit_offset_kept(self):
+        result = check("SELECT * FROM orders LIMIT 10 OFFSET 5")
+        assert result.modified_sql.endswith("LIMIT 10 OFFSET 5")
+
+    def test_limit_word_in_string_does_not_skip_cap(self):
+        result = check("SELECT * FROM orders a, orders b WHERE 'LIMIT' <> ''")
+        assert result.passed
+        assert result.modified_sql.endswith("LIMIT 1000")
+
+    def test_limit_in_subquery_does_not_skip_outer_cap(self):
+        result = check("SELECT * FROM customers WHERE id IN (SELECT customer_id FROM orders LIMIT 5)")
+        assert result.modified_sql.endswith("LIMIT 1000")
+
+    def test_non_numeric_limit_blocked(self):
+        assert not check("SELECT * FROM orders LIMIT (SELECT 5)").passed
+
+
+class TestMoreDangerousFunctions:
+    @pytest.mark.parametrize("sql", [
+        "SELECT UPDATEXML(1, CONCAT(0x7e, (SELECT 1)), 1)",
+        "SELECT EXTRACTVALUE(1, CONCAT(0x7e, 1))",
+        "SELECT RELEASE_LOCK('x')",
+        "SELECT IS_FREE_LOCK('x')",
+    ])
+    def test_blocked(self, sql):
+        result = check(sql)
+        assert not result.passed
+        assert "dangerous_function" in result.rules_applied
+
+
+class TestRealisticQueriesPass:
+    @pytest.mark.parametrize("sql", [
+        "SELECT c.id, c.name, SUM(o.total_amount) AS total_spent\nFROM customers c\n"
+        "JOIN orders o ON c.id = o.customer_id\nGROUP BY c.id, c.name\nORDER BY total_spent DESC\nLIMIT 10;",
+        "SELECT p.category, AVG(o.total_amount) FROM orders o JOIN products p ON o.product_id = p.id GROUP BY p.category",
+        "SELECT YEAR(order_date) AS y, SUM(total_amount) FROM orders "
+        "WHERE order_date >= DATE_SUB('2025-01-01', INTERVAL 3 MONTH) GROUP BY y",
+        "SELECT GROUP_CONCAT(name SEPARATOR ', ') FROM customers",
+        "SELECT c.id, MAX(o.order_date) AS last_order FROM customers c LEFT JOIN orders o ON c.id = o.customer_id "
+        "WHERE c.tier IN ('gold', 'platinum') GROUP BY c.id "
+        "HAVING last_order IS NULL OR last_order < DATE_SUB((SELECT MAX(order_date) FROM orders), INTERVAL 6 MONTH)",
+        "SELECT COUNT(*) FROM orders WHERE order_date BETWEEN '2025-03-01 10:30:00' AND '2025-03-31'",
+    ])
+    def test_passes(self, sql):
+        result = check(sql)
+        assert result.passed, result.blocked_reason

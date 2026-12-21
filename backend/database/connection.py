@@ -9,9 +9,9 @@ import logging
 from contextlib import contextmanager
 from typing import Generator
 
-from sqlalchemy import create_engine, text, event
+from sqlalchemy import create_engine, event, text
 from sqlalchemy.engine import Engine
-from sqlalchemy.orm import sessionmaker, Session
+from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import QueuePool
 
 from config import settings
@@ -19,7 +19,7 @@ from config import settings
 logger = logging.getLogger(__name__)
 
 
-def _create_engine(url: str, readonly: bool = False) -> Engine:
+def _create_engine(url, readonly: bool = False) -> Engine:
     """
     Create a SQLAlchemy engine with connection pooling.
 
@@ -38,7 +38,9 @@ def _create_engine(url: str, readonly: bool = False) -> Engine:
         pool_timeout=30,
         pool_recycle=3600,
         pool_pre_ping=True,
-        echo=settings.debug,
+        connect_args={"connect_timeout": 10, "local_infile": False},
+        # Never echo SQL parameters: they include encrypted credentials.
+        echo=False,
     )
 
     if readonly:

@@ -15,6 +15,8 @@ env/
 
 # Environment variables
 .env
+.env.*
+!.env.example
 
 # IDE
 .vscode/
@@ -32,3 +34,22 @@ NlQuery.code-workspace
 
 # Test caches
 .pytest_cache/
+
+# Node / Next.js
+node_modules/
+.next/
+out/
+*.tsbuildinfo
+
+# Runtime caches and logs
+cache/
+*.log
+
+# Coverage and lint caches
+.coverage
+.coverage.*
+coverage/
+htmlcov/
+coverage.xml
+.ruff_cache/
+.mypy_cache/

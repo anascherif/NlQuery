@@ -7,20 +7,39 @@ provider fallback chains, and comprehensive call logging.
 """
 
 import logging
+import threading
 import time
+from collections import deque
 from typing import Any, Optional, Type, TypeVar
 
 import instructor
+import openai
 from openai import OpenAI
 from pydantic import BaseModel
-from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_exception_type
+from tenacity import retry, retry_if_exception, stop_after_attempt, wait_exponential
 
-from llm.providers import get_provider, get_fallback_chain, ProviderConfig
-from config import settings
+from llm.providers import ProviderConfig, get_fallback_chain, get_provider
 
 logger = logging.getLogger(__name__)
 
 T = TypeVar("T", bound=BaseModel)
+
+# Keep only the most recent calls in memory.
+MAX_CALL_LOGS = 500
+
+
+class NoProviderConfigured(RuntimeError):
+    """No LLM provider has an API key."""
+
+
+def _is_retryable(exc: BaseException) -> bool:
+    """Retry only transient failures; never auth, permission or bad-request errors."""
+    return isinstance(exc, (
+        openai.RateLimitError,
+        openai.APITimeoutError,
+        openai.APIConnectionError,
+        openai.InternalServerError,
+    ))
 
 
 class LLMCallLog:
@@ -63,7 +82,7 @@ class LLMCallLog:
 class LLMClient:
     """
     Unified multi-provider LLM client.
-    
+
     Wraps OpenAI-compatible APIs and supports structured output via instructor.
     Features automatic retry, provider fallback, and call logging.
     """
@@ -72,7 +91,8 @@ class LLMClient:
         """Initialize the LLM client with empty caches."""
         self._clients: dict[str, OpenAI] = {}
         self._instructor_clients: dict[str, instructor.Instructor] = {}
-        self._call_logs: list[LLMCallLog] = []
+        self._call_logs: deque[LLMCallLog] = deque(maxlen=MAX_CALL_LOGS)
+        self._lock = threading.Lock()
 
     def _get_raw_client(self, provider_config: ProviderConfig) -> OpenAI:
         """
@@ -85,14 +105,15 @@ class LLMClient:
             Configured OpenAI client instance.
         """
         key = provider_config.name
-        if key not in self._clients:
-            self._clients[key] = OpenAI(
-                base_url=provider_config.base_url,
-                api_key=provider_config.api_key or "dummy-key",
-                timeout=60.0,
-                max_retries=0,  # We handle retries ourselves
-            )
-        return self._clients[key]
+        with self._lock:
+            if key not in self._clients:
+                self._clients[key] = OpenAI(
+                    base_url=provider_config.base_url,
+                    api_key=provider_config.api_key,
+                    timeout=60.0,
+                    max_retries=0,  # We handle retries ourselves
+                )
+            return self._clients[key]
 
     def _get_instructor_client(self, provider_config: ProviderConfig) -> instructor.Instructor:
         """
@@ -105,10 +126,11 @@ class LLMClient:
             Instructor-wrapped OpenAI client.
         """
         key = provider_config.name
-        if key not in self._instructor_clients:
-            raw = self._get_raw_client(provider_config)
-            self._instructor_clients[key] = instructor.from_openai(raw)
-        return self._instructor_clients[key]
+        raw = self._get_raw_client(provider_config)
+        with self._lock:
+            if key not in self._instructor_clients:
+                self._instructor_clients[key] = instructor.from_openai(raw)
+            return self._instructor_clients[key]
 
     def complete(
         self,
@@ -141,15 +163,22 @@ class LLMClient:
             Exception: If all providers in the fallback chain fail.
         """
         chain = get_fallback_chain(provider)
+        if not chain:
+            raise NoProviderConfigured(
+                "No LLM provider is configured. Set OPENROUTER_API_KEY, NVIDIA_API_KEY "
+                "or DEEPSEEK_API_KEY in .env."
+            )
         last_error = None
 
-        for provider_name in chain:
+        for index, provider_name in enumerate(chain):
             try:
                 result = self._complete_with_retry(
                     provider_name=provider_name,
                     messages=messages,
                     response_model=response_model,
-                    model=model,
+                    # A model id only makes sense for the provider it was
+                    # chosen for; fallback providers use their own default.
+                    model=model if index == 0 else None,
                     temperature=temperature,
                     max_tokens=max_tokens,
                 )
@@ -161,14 +190,13 @@ class LLMClient:
                     f"Trying next in fallback chain..."
                 )
 
-        raise Exception(
-            f"All providers in fallback chain failed. Last error: {last_error}"
-        )
+        assert last_error is not None
+        raise last_error
 
     @retry(
         stop=stop_after_attempt(3),
         wait=wait_exponential(multiplier=1, min=1, max=10),
-        retry=retry_if_exception_type(Exception),
+        retry=retry_if_exception(_is_retryable),
         reraise=True,
     )
     def _complete_with_retry(
@@ -212,6 +240,7 @@ class LLMClient:
                     response_model=response_model,
                     temperature=use_temp,
                     max_tokens=use_max_tokens,
+                    max_retries=1,
                 )
                 call_log.success = True
             else:
@@ -230,12 +259,12 @@ class LLMClient:
                     call_log.completion_tokens = response.usage.completion_tokens or 0
                     call_log.total_tokens = response.usage.total_tokens or 0
 
-                result = response.choices[0].message.content
+                result = response.choices[0].message.content if response.choices else None
                 call_log.success = True
 
         except Exception as e:
             call_log.success = False
-            call_log.error = str(e)
+            call_log.error = str(e)[:500]
             raise
         finally:
             call_log.latency_ms = (time.time() - start_time) * 1000

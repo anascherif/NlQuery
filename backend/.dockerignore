@@ -1,0 +1,39 @@
+# Python build and cache output
+__pycache__/
+**/__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Local caches and runtime data
+cache/
+.cache/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+htmlcov/
+.coverage
+coverage.xml
+*.log
+
+# Secrets
+.env
+.env.*
+
+# Tooling and VCS
+.git/
+.gitignore
+.vscode/
+.idea/
+Dockerfile
+.dockerignore
+
+# Not needed at runtime (tests run in CI and locally)
+tests/

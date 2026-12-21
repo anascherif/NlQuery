@@ -1,17 +1,16 @@
 """
 History API Route
 
-GET /v1/history — Returns query history for a session.
+GET /v1/history — Returns query history for the caller's session only.
 """
 
-import json
 import logging
-from typing import Optional
 
-from fastapi import APIRouter, Header, Query
+from fastapi import APIRouter, Depends, Query
 from sqlalchemy import text
 
-from api.models import HistoryResponse, HistoryItem
+from api.deps import require_session_id
+from api.models import HistoryItem, HistoryResponse
 from database.connection import get_app_session
 
 logger = logging.getLogger(__name__)
@@ -19,63 +18,48 @@ router = APIRouter()
 
 
 @router.get("/history", response_model=HistoryResponse)
-async def get_history(
+def get_history(
     limit: int = Query(default=20, ge=1, le=100, description="Number of history items to return"),
-    x_session_id: Optional[str] = Header(default=None, alias="X-Session-ID"),
+    session_id: str = Depends(require_session_id),
 ) -> HistoryResponse:
     """
-    Return the last N queries for a session.
+    Return the last N queries of the calling session.
 
-    Args:
-        limit: Maximum number of history items to return.
-        x_session_id: Session ID to filter history by.
-
-    Returns:
-        HistoryResponse with query history items.
+    A session ID is required: without one this endpoint used to return
+    every user's questions and SQL.
     """
     try:
         with get_app_session() as session:
-            if x_session_id:
-                result = session.execute(
-                    text("""
-                        SELECT id, question, sql_query, confidence_score, status, 
-                               created_at, execution_time_ms, row_count
-                        FROM query_history
-                        WHERE session_id = :sid
-                        ORDER BY created_at DESC
-                        LIMIT :limit
-                    """),
-                    {"sid": x_session_id, "limit": limit},
-                )
-            else:
-                result = session.execute(
-                    text("""
-                        SELECT id, question, sql_query, confidence_score, status,
-                               created_at, execution_time_ms, row_count
-                        FROM query_history
-                        ORDER BY created_at DESC
-                        LIMIT :limit
-                    """),
-                    {"limit": limit},
-                )
+            rows = session.execute(
+                text("""
+                    SELECT id, question, sql_query, confidence_score, status,
+                           created_at, execution_time_ms, row_count
+                    FROM query_history
+                    WHERE session_id = :sid
+                    ORDER BY created_at DESC
+                    LIMIT :limit
+                """),
+                {"sid": session_id, "limit": limit},
+            ).fetchall()
 
-            rows = result.fetchall()
-            items = []
-            for row in rows:
-                items.append(HistoryItem(
+            items = [
+                HistoryItem(
                     query_id=row[0],
                     question=row[1],
                     sql=row[2],
-                    confidence=float(row[3]) if row[3] else None,
+                    confidence=float(row[3]) if row[3] is not None else None,
                     status=row[4],
                     timestamp=row[5].isoformat() if row[5] else "",
-                    execution_time_ms=float(row[6]) if row[6] else None,
+                    execution_time_ms=float(row[6]) if row[6] is not None else None,
                     row_count=row[7],
-                ))
+                )
+                for row in rows
+            ]
 
-            # Get total count
-            count_result = session.execute(text("SELECT COUNT(*) FROM query_history"))
-            total = count_result.scalar() or 0
+            total = session.execute(
+                text("SELECT COUNT(*) FROM query_history WHERE session_id = :sid"),
+                {"sid": session_id},
+            ).scalar() or 0
 
             return HistoryResponse(items=items, total=total)
 

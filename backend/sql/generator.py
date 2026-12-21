@@ -12,13 +12,13 @@ from typing import Optional
 import sqlparse
 from pydantic import BaseModel, Field
 
-from database.schema_extractor import SchemaContext, SchemaExtractor
+from database.schema_extractor import SchemaExtractor
 from llm.client import LLMClient
 from llm.prompts import (
-    SQL_GENERATION_SYSTEM,
-    SQL_GENERATION_USER,
     AMBIGUITY_RESOLUTION_SYSTEM,
     AMBIGUITY_RESOLUTION_USER,
+    SQL_GENERATION_SYSTEM,
+    SQL_GENERATION_USER,
 )
 
 logger = logging.getLogger(__name__)
@@ -62,10 +62,10 @@ class ClarificationRequest(BaseModel):
 def validate_sql_syntax(sql: str) -> tuple[bool, Optional[str]]:
     """
     Validate SQL syntax using sqlparse.
-    
+
     Args:
         sql: SQL query string to validate.
-    
+
     Returns:
         Tuple of (is_valid, error_message).
     """
@@ -101,18 +101,18 @@ def generate_sql(
 ) -> SQLGenerationResult:
     """
     Generate a MySQL query from a natural language question.
-    
+
     Uses embedding-based schema filtering to include only relevant tables,
     builds a context-rich prompt with few-shot examples, and validates
     the generated SQL syntax. Retries once on syntax failure.
-    
+
     Args:
         question: Natural language question from the user.
         schema_extractor: SchemaExtractor instance for the target database.
         llm_client: LLMClient instance for LLM calls.
         provider: Optional LLM provider override.
         model: Optional LLM model override.
-    
+
     Returns:
         SQLGenerationResult with the generated SQL and metadata.
     """
@@ -190,14 +190,14 @@ def resolve_ambiguity(
 ) -> ClarificationRequest:
     """
     Generate clarification options for an ambiguous question.
-    
+
     Args:
         question: The ambiguous natural language question.
         schema_extractor: SchemaExtractor for schema context.
         llm_client: LLMClient for LLM calls.
         provider: Optional LLM provider override.
         model: Optional LLM model override.
-    
+
     Returns:
         ClarificationRequest with possible interpretations.
     """

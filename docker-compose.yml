@@ -1,23 +1,55 @@
-version: "3.8"
+# ─────────────────────────────────────────────────────────────
+# NLQuery local stack: MySQL 8 + FastAPI backend + Next.js frontend
+#
+#   cp .env.example .env      # then fill in every "change-me" value
+#   make keygen               # paste the output into ENCRYPTION_KEY
+#   make up
+#
+# Published ports are bound to 127.0.0.1 so nothing is reachable from
+# other machines on your network. Put a reverse proxy in front if you
+# need to expose the app.
+# ─────────────────────────────────────────────────────────────
+
+name: nlquery
 
 services:
-  # ── MySQL Database ──
+  # ── MySQL Database ─────────────────────────────────────────
   mysql:
     image: mysql:8.0
     container_name: nlquery-mysql
     restart: unless-stopped
     environment:
-      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-root_secret_2024}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?set MYSQL_ROOT_PASSWORD in .env}
       MYSQL_DATABASE: ${MYSQL_DATABASE:-nlquery}
       MYSQL_USER: ${MYSQL_USER:-nlquery_app}
-      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-nlquery_secret_2024}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?set MYSQL_PASSWORD in .env}
+      # Consumed by docker/mysql/00-users.sh on first boot
+      MYSQL_READONLY_USER: ${MYSQL_READONLY_USER:-nlquery_readonly}
+      MYSQL_READONLY_PASSWORD: ${MYSQL_READONLY_PASSWORD:?set MYSQL_READONLY_PASSWORD in .env}
     ports:
-      - "3306:3306"
+      - "127.0.0.1:3306:3306"
     volumes:
       - mysql_data:/var/lib/mysql
-      - ./backend/database/seed.sql:/docker-entrypoint-initdb.d/01-seed.sql
+      # Init scripts run in name order, only when the data volume is empty:
+      #   00 creates the read-only user, 10 loads schema + sample data,
+      #   99 applies least-privilege grants.
+      - type: bind
+        source: ./docker/mysql/00-users.sh
+        target: /docker-entrypoint-initdb.d/00-users.sh
+        read_only: true
+      - type: bind
+        source: ./backend/database/seed.sql
+        target: /docker-entrypoint-initdb.d/10-seed.sql
+        read_only: true
+      - type: bind
+        source: ./backend/database/grants.sql
+        target: /docker-entrypoint-initdb.d/99-grants.sql
+        read_only: true
     healthcheck:
-      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-u", "root", "-p${MYSQL_ROOT_PASSWORD:-root_secret_2024}"]
+      # TCP ping (not the socket) so the check only passes once the real
+      # server is up, not the temporary one used during initialisation.
+      # The password is read from the container env, never put on argv.
+      test: ["CMD-SHELL", "MYSQL_PWD=\"$$MYSQL_ROOT_PASSWORD\" mysqladmin ping -h 127.0.0.1 -uroot --silent"]
       interval: 5s
       timeout: 5s
       retries: 30
@@ -25,53 +57,81 @@ services:
     networks:
       - nlquery-net
 
-  # ── FastAPI Backend ──
+  # ── FastAPI Backend ────────────────────────────────────────
   backend:
     build:
       context: ./backend
       dockerfile: Dockerfile
+      args:
+        EMBEDDING_MODEL: ${EMBEDDING_MODEL:-all-MiniLM-L6-v2}
     container_name: nlquery-backend
     restart: unless-stopped
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     environment:
+      # Database (the backend never receives the root password)
       MYSQL_HOST: mysql
       MYSQL_PORT: 3306
       MYSQL_DATABASE: ${MYSQL_DATABASE:-nlquery}
       MYSQL_USER: ${MYSQL_USER:-nlquery_app}
-      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-nlquery_secret_2024}
-      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-root_secret_2024}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?set MYSQL_PASSWORD in .env}
       MYSQL_READONLY_USER: ${MYSQL_READONLY_USER:-nlquery_readonly}
-      MYSQL_READONLY_PASSWORD: ${MYSQL_READONLY_PASSWORD:-readonly_secret_2024}
+      MYSQL_READONLY_PASSWORD: ${MYSQL_READONLY_PASSWORD:?set MYSQL_READONLY_PASSWORD in .env}
+      # LLM providers
       OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
       NVIDIA_API_KEY: ${NVIDIA_API_KEY:-}
       DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
       DEFAULT_PROVIDER: ${DEFAULT_PROVIDER:-openrouter}
       DEFAULT_MODEL: ${DEFAULT_MODEL:-deepseek/deepseek-chat-v3-0324:free}
+      ALLOW_CUSTOM_MODELS: ${ALLOW_CUSTOM_MODELS:-false}
+      # Embeddings
       EMBEDDING_MODEL: ${EMBEDDING_MODEL:-all-MiniLM-L6-v2}
+      # Query execution limits
       MAX_ROWS: ${MAX_ROWS:-1000}
       QUERY_TIMEOUT_SECONDS: ${QUERY_TIMEOUT_SECONDS:-30}
+      # Security
+      ENCRYPTION_KEY: ${ENCRYPTION_KEY:?set ENCRYPTION_KEY in .env (run make keygen)}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000}
+      RATE_LIMIT_PER_MINUTE: ${RATE_LIMIT_PER_MINUTE:-20}
+      ALLOW_PRIVATE_DB_HOSTS: ${ALLOW_PRIVATE_DB_HOSTS:-true}
+      # Runtime
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      WEB_CONCURRENCY: ${WEB_CONCURRENCY:-1}
+      ENABLE_DOCS: ${ENABLE_DOCS:-true}
     depends_on:
       mysql:
         condition: service_healthy
     volumes:
       - embedding_cache:/app/cache
+    healthcheck:
+      test: ["CMD", "python", "-c", "import sys, urllib.request; r = urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=4); sys.exit(0 if r.status == 200 else 1)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 90s
+    security_opt:
+      - no-new-privileges:true
     networks:
       - nlquery-net
 
-  # ── Next.js Frontend ──
+  # ── Next.js Frontend ───────────────────────────────────────
   frontend:
     build:
       context: ./frontend
       dockerfile: Dockerfile
+      args:
+        # Inlined into the browser bundle at build time. The browser calls
+        # the API directly, so this must be reachable from the user's machine.
+        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:8000}
     container_name: nlquery-frontend
     restart: unless-stopped
     ports:
-      - "3000:3000"
-    environment:
-      NEXT_PUBLIC_API_URL: http://localhost:8000
+      - "127.0.0.1:3000:3000"
     depends_on:
-      - backend
+      backend:
+        condition: service_healthy
+    security_opt:
+      - no-new-privileges:true
     networks:
       - nlquery-net
 
