@@ -4,19 +4,22 @@ NLQuery FastAPI Application Entry Point
 Main application setup with middleware, routes, CORS, and lifecycle events.
 """
 
+import asyncio
 import logging
-import time
 import sys
+import time
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
-from config import settings
-from database.connection import check_database_health, init_system_tables, app_engine
 from api.models import HealthResponse
-from api.routes import query, schema, history, feedback, connections
+from api.routes import connections, feedback, history, query, schema
+from config import settings
+from database.connection import app_engine, check_database_health, init_system_tables
+from database.connection_manager import engine_cache
+from database.encryption import validate_encryption_key
 from llm.providers import get_available_providers
 
 # Configure logging
@@ -34,6 +37,9 @@ async def lifespan(app: FastAPI):
     # ── Startup ──
     logger.info(f"Starting {settings.app_name}...")
 
+    # Fail fast on a malformed ENCRYPTION_KEY instead of on first use.
+    validate_encryption_key()
+
     # Wait for database to be ready (with retries for Docker startup)
     max_retries = 30
     for attempt in range(max_retries):
@@ -41,7 +47,7 @@ async def lifespan(app: FastAPI):
             logger.info("Database connection established")
             break
         logger.warning(f"Database not ready (attempt {attempt + 1}/{max_retries}). Retrying in 2s...")
-        time.sleep(2)
+        await asyncio.sleep(2)
     else:
         logger.error("Could not connect to database after max retries")
 
@@ -56,40 +62,59 @@ async def lifespan(app: FastAPI):
 
     # ── Shutdown ──
     logger.info(f"{settings.app_name} shutting down...")
+    engine_cache.clear()
 
 
 # Create FastAPI app
 app = FastAPI(
     title="NLQuery API",
-    description="Text-to-SQL with AI Guardrails and Confidence Scoring",
-    version="1.0.0",
+    description="Text-to-SQL with guardrails, hallucination detection and confidence scoring",
+    version="1.1.0",
     lifespan=lifespan,
+    docs_url="/docs" if settings.enable_docs else None,
+    redoc_url="/redoc" if settings.enable_docs else None,
+    openapi_url="/openapi.json" if settings.enable_docs else None,
 )
 
 # ── CORS Middleware ──
+# Explicit origins, methods and headers. No cookies are used (the session ID
+# travels in a header), so credentials are not allowed.
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://localhost:3000",
-        "http://127.0.0.1:3000",
-        "http://frontend:3000",
-    ],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=settings.cors_origin_list,
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+    allow_headers=["Content-Type", "X-Session-ID"],
+    expose_headers=["Retry-After"],
+    max_age=600,
 )
+
+_SECURITY_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+    "Cross-Origin-Resource-Policy": "same-site",
+    "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
+}
 
 
 # ── Request Logging Middleware ──
 @app.middleware("http")
 async def log_requests(request: Request, call_next):
     """Log every incoming request with timing information."""
-    start_time = time.time()
+    start_time = time.perf_counter()
     response = await call_next(request)
-    duration_ms = (time.time() - start_time) * 1000
+    duration_ms = (time.perf_counter() - start_time) * 1000
 
+    for header, value in _SECURITY_HEADERS.items():
+        response.headers.setdefault(header, value)
+    if not request.url.path.startswith(("/docs", "/redoc")):
+        response.headers.setdefault("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
+    response.headers.setdefault("Cache-Control", "no-store")
+
+    # Path only: query strings may carry identifiers we don't want in logs.
     logger.info(
-        f"{request.method} {request.url.path} → {response.status_code} "
+        f"{request.method} {request.url.path} -> {response.status_code} "
         f"({duration_ms:.0f}ms)"
     )
     return response
@@ -104,7 +129,7 @@ app.include_router(connections.router, prefix="/v1", tags=["Connections"])
 
 
 @app.get("/health", response_model=HealthResponse, tags=["Health"])
-async def health_check() -> HealthResponse:
+def health_check() -> HealthResponse:
     """Check application health including database and LLM provider status."""
     db_healthy = check_database_health()
     providers = get_available_providers()
@@ -121,8 +146,8 @@ async def root():
     """API root — redirects to docs."""
     return {
         "name": "NLQuery API",
-        "version": "1.0.0",
-        "docs": "/docs",
+        "version": app.version,
+        "docs": "/docs" if settings.enable_docs else None,
         "health": "/health",
     }
 

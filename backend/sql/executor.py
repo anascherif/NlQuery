@@ -11,11 +11,11 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
-from sqlalchemy import text
-from sqlalchemy.exc import OperationalError, ProgrammingError
+import pymysql
+from sqlalchemy.exc import DBAPIError
 
-from database.connection import get_readonly_session
 from config import settings
+from database.connection import readonly_engine
 
 logger = logging.getLogger(__name__)
 
@@ -44,177 +44,123 @@ class ExecutionResult:
         }
 
 
-def execute_query(sql: str, timeout_seconds: Optional[int] = None) -> ExecutionResult:
+def execute_query(sql: str, timeout_seconds: Optional[int] = None, engine=None) -> ExecutionResult:
     """
-    Safely execute a SQL query using the read-only database connection.
+    Safely execute a guardrail-checked SQL query.
 
     Defense layers:
-    1. Uses nlquery_readonly MySQL user with only SELECT privilege
-    2. Executes in a transaction that always rolls back
-    3. Sets session-level read-only transaction mode
-    4. Hard timeout via MySQL wait_timeout
+    1. Uses a read-only MySQL account (nlquery_readonly by default, or the
+       user's own connection) whose session is set to READ ONLY on connect
+    2. Runs inside START TRANSACTION READ ONLY and always rolls back
+    3. Hard per-statement timeout via MAX_EXECUTION_TIME
+    4. Never materialises more than MAX_ROWS + 1 rows in memory
     5. Captures EXPLAIN output for transparency
 
     Args:
-        sql: The SQL query to execute (should already be guardrail-checked).
+        sql: The SQL query to execute (must already be guardrail-checked).
         timeout_seconds: Query timeout override. Defaults to settings.
+        engine: Optional SQLAlchemy engine for a user-defined connection.
+            Defaults to the built-in read-only engine.
 
     Returns:
         ExecutionResult with rows, columns, timing, and EXPLAIN plan.
     """
-    timeout = timeout_seconds or settings.query_timeout_seconds
+    timeout = int(timeout_seconds or settings.query_timeout_seconds)
+    max_rows = settings.max_rows or 1000
     result = ExecutionResult()
+    target_engine = engine if engine is not None else readonly_engine
 
     try:
-        with get_readonly_session() as session:
-            # Set query timeout at MySQL session level
-            session.execute(text(f"SET SESSION MAX_EXECUTION_TIME = {timeout * 1000}"))
+        with target_engine.connect() as conn:
+            try:
+                # MAX_EXECUTION_TIME applies to read-only SELECT statements (MySQL 5.7.8+)
+                conn.exec_driver_sql(f"SET SESSION MAX_EXECUTION_TIME = {timeout * 1000}")
+            except Exception:
+                logger.debug("MAX_EXECUTION_TIME not supported by this server")
 
-            # Capture EXPLAIN plan before executing
-            result.explain_plan = _get_explain_plan(session, sql)
+            conn.exec_driver_sql("START TRANSACTION READ ONLY")
+            try:
+                result.explain_plan = _get_explain_plan(conn, sql)
 
-            # Execute the actual query
-            start_time = time.time()
-            query_result = session.execute(text(sql))
-            elapsed_ms = (time.time() - start_time) * 1000
+                start_time = time.perf_counter()
+                columns, raw_rows = _run_raw(conn, sql, max_rows + 1)
+                result.execution_time_ms = (time.perf_counter() - start_time) * 1000
 
-            result.execution_time_ms = elapsed_ms
+                if len(raw_rows) > max_rows:
+                    raw_rows = raw_rows[:max_rows]
+                    result.truncated = True
+                result.columns = columns
+                result.rows = [dict(zip(columns, row, strict=False)) for row in raw_rows]
+                result.row_count = len(result.rows)
+                if result.row_count == max_rows:
+                    result.truncated = True
+            finally:
+                # Defense-in-depth: nothing a query does is ever committed.
+                conn.rollback()
 
-            # Extract column names
-            if query_result.keys():
-                result.columns = list(query_result.keys())
-
-            # Fetch all rows and convert to list of dicts
-            raw_rows = query_result.fetchall()
-            result.rows = [dict(zip(result.columns, row)) for row in raw_rows]
-            result.row_count = len(result.rows)
-
-            # Check if results were truncated by LIMIT
-            if result.row_count == settings.max_rows:
-                result.truncated = True
-
-            # Make all values JSON-serializable
             result.rows = _serialize_rows(result.rows)
-
             logger.info(
                 f"Query executed: {result.row_count} rows in {result.execution_time_ms:.0f}ms"
             )
 
-    except OperationalError as e:
-        error_msg = str(e.orig) if hasattr(e, 'orig') else str(e)
-        if "MAX_EXECUTION_TIME" in error_msg or "timed out" in error_msg.lower():
-            result.error = f"Query timed out after {timeout} seconds. Try a more specific query."
+    except (DBAPIError, pymysql.err.MySQLError) as e:
+        error_msg = str(getattr(e, "orig", None) or e)
+        if "3024" in error_msg or "maximum statement execution time" in error_msg.lower():
+            result.error = f"Query timed out after {timeout} seconds. Try a more specific question."
         else:
             result.error = _friendly_error(error_msg)
-        logger.error(f"Query execution error: {result.error}")
-
-    except ProgrammingError as e:
-        error_msg = str(e.orig) if hasattr(e, 'orig') else str(e)
-        result.error = _friendly_error(error_msg)
-        logger.error(f"Query programming error: {result.error}")
+        logger.error(f"Query execution error: {error_msg[:500]}")
 
     except Exception as e:
-        result.error = f"Unexpected error: {str(e)}"
+        result.error = "The query could not be executed."
         logger.error(f"Unexpected query error: {e}", exc_info=True)
 
     return result
 
 
 def execute_query_with_engine(sql: str, engine, timeout_seconds: Optional[int] = None) -> ExecutionResult:
+    """Execute a guardrail-checked query on a user-defined connection.
+
+    Kept for backwards compatibility; applies exactly the same protections
+    as execute_query (read-only transaction, timeout, row cap).
     """
-    Execute a SQL query using a dynamically-provided engine.
+    return execute_query(sql, timeout_seconds=timeout_seconds, engine=engine)
 
-    Used for user-defined database connections. Applies the same
-    safety measures (timeout, serialization) but uses a custom engine.
 
-    Args:
-        sql: The SQL query to execute.
-        engine: SQLAlchemy Engine for the target database.
-        timeout_seconds: Query timeout override.
-
-    Returns:
-        ExecutionResult with rows, columns, timing, and EXPLAIN plan.
+def _run_raw(conn: Any, sql: str, max_rows: int) -> tuple[list[str], list[tuple]]:
     """
-    timeout = timeout_seconds or settings.query_timeout_seconds
-    result = ExecutionResult()
+    Run SQL on the raw DB-API cursor with NO parameter processing.
 
+    SQLAlchemy's text() treats ':name' as a bind parameter and the driver
+    treats '%' as a format marker when parameters are passed, which broke
+    valid queries such as LIKE '%e%' or '10:30:00'. Guardrail-checked SQL is
+    sent to the server exactly as it was checked.
+    """
+    cursor = conn.connection.dbapi_connection.cursor()
     try:
-        with engine.connect() as conn:
-            # Set query timeout
-            try:
-                conn.execute(text(f"SET SESSION MAX_EXECUTION_TIME = {timeout * 1000}"))
-            except Exception:
-                pass  # Not all MySQL versions support this
-
-            # Capture EXPLAIN plan
-            try:
-                explain_result = conn.execute(text(f"EXPLAIN {sql}"))
-                rows = explain_result.fetchall()
-                columns = list(explain_result.keys())
-                lines = [" | ".join(columns)]
-                lines.append("-" * len(lines[0]))
-                for row in rows:
-                    lines.append(" | ".join(str(v) for v in row))
-                result.explain_plan = "\n".join(lines)
-            except Exception:
-                pass
-
-            # Execute query
-            start_time = time.time()
-            query_result = conn.execute(text(sql))
-            elapsed_ms = (time.time() - start_time) * 1000
-            result.execution_time_ms = elapsed_ms
-
-            if query_result.keys():
-                result.columns = list(query_result.keys())
-
-            raw_rows = query_result.fetchall()
-            result.rows = [dict(zip(result.columns, row)) for row in raw_rows]
-            result.row_count = len(result.rows)
-
-            if result.row_count == settings.max_rows:
-                result.truncated = True
-
-            result.rows = _serialize_rows(result.rows)
-
-            logger.info(
-                f"Dynamic query executed: {result.row_count} rows in {result.execution_time_ms:.0f}ms"
-            )
-
-    except OperationalError as e:
-        error_msg = str(e.orig) if hasattr(e, 'orig') else str(e)
-        if "MAX_EXECUTION_TIME" in error_msg or "timed out" in error_msg.lower():
-            result.error = f"Query timed out after {timeout} seconds."
-        else:
-            result.error = _friendly_error(error_msg)
-        logger.error(f"Dynamic query error: {result.error}")
-
-    except ProgrammingError as e:
-        error_msg = str(e.orig) if hasattr(e, 'orig') else str(e)
-        result.error = _friendly_error(error_msg)
-
-    except Exception as e:
-        result.error = f"Unexpected error: {str(e)}"
-        logger.error(f"Unexpected dynamic query error: {e}", exc_info=True)
-
-    return result
+        cursor.execute(sql)
+        if cursor.description is None:
+            return [], []
+        columns = [col[0] for col in cursor.description]
+        rows = list(cursor.fetchmany(max_rows))
+        return columns, rows
+    finally:
+        cursor.close()
 
 
-def _get_explain_plan(session: Any, sql: str) -> Optional[str]:
+def _get_explain_plan(conn: Any, sql: str) -> Optional[str]:
     """
     Capture the EXPLAIN output for a query.
 
     Args:
-        session: SQLAlchemy session.
-        sql: The SQL query to explain.
+        conn: SQLAlchemy connection.
+        sql: The guardrail-checked SQL query to explain.
 
     Returns:
         Formatted EXPLAIN output string, or None on failure.
     """
     try:
-        explain_result = session.execute(text(f"EXPLAIN {sql}"))
-        rows = explain_result.fetchall()
-        columns = list(explain_result.keys())
+        columns, rows = _run_raw(conn, f"EXPLAIN {sql}", 200)
 
         lines = [" | ".join(columns)]
         lines.append("-" * len(lines[0]))
@@ -239,8 +185,8 @@ def _serialize_rows(rows: list[dict]) -> list[dict]:
     Returns:
         List of row dictionaries with all values JSON-serializable.
     """
-    import decimal
     import datetime
+    import decimal
 
     serialized = []
     for row in rows:
@@ -280,13 +226,16 @@ def _friendly_error(raw_error: str) -> str:
         "1242": "Subquery returned more than 1 row where only 1 was expected.",
         "1292": "Invalid date or datetime value in the query.",
         "1048": "A required column has a NULL value.",
+        "1142": "The read-only account is not allowed to read that table.",
+        "1143": "The read-only account is not allowed to read that column.",
+        "1792": "Write operations are not allowed in a read-only transaction.",
+        "3024": "Query timed out. Try a more specific question.",
     }
 
     for code, message in error_map.items():
         if code in raw_error:
             return message
 
-    # Generic fallback
-    if len(raw_error) > 200:
-        return f"Database error: {raw_error[:200]}..."
-    return f"Database error: {raw_error}"
+    # Generic fallback: never echo raw driver errors (they can include SQL,
+    # host names or parameters). Details stay in the server log.
+    return "The database rejected the query. Try rephrasing the question."

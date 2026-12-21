@@ -37,7 +37,11 @@ def get_openrouter_config() -> ProviderConfig:
         name="openrouter",
         base_url="https://openrouter.ai/api/v1",
         api_key=settings.openrouter_api_key,
-        default_model="deepseek/deepseek-chat-v3-0324:free",
+        default_model=(
+            settings.default_model
+            if settings.default_provider == "openrouter" and settings.default_model
+            else "deepseek/deepseek-chat-v3-0324:free"
+        ),
         free_models=[
             "deepseek/deepseek-chat-v3-0324:free",
             "meta-llama/llama-3.3-70b-instruct:free",
@@ -175,10 +179,56 @@ def get_fallback_chain(primary: Optional[str] = None) -> list[str]:
     primary = primary or settings.default_provider
     all_names = list(PROVIDERS.keys())
 
-    # Put primary first, then the rest in order, only if configured
-    chain = [primary] if primary in all_names else []
+    # Primary first, then the others; only providers with an API key, so a
+    # missing key does not cost three failed retries per call.
+    chain = [primary] if primary in all_names and PROVIDERS[primary].is_configured() else []
     for name in all_names:
         if name != primary and PROVIDERS[name].is_configured():
             chain.append(name)
 
     return chain
+
+
+def resolve_provider_and_model(
+    provider: Optional[str], model: Optional[str]
+) -> tuple[Optional[str], Optional[str]]:
+    """
+    Validate a client-requested provider/model pair.
+
+    Clients may only pick models from the provider's allowlist (free_models
+    plus the default), unless ALLOW_CUSTOM_MODELS is enabled. Without this,
+    anyone could make the server's API key pay for any paid model.
+
+    Returns:
+        The (provider, model) pair to use; None means "server default".
+
+    Raises:
+        ValueError: with a user-facing message when the pair is not allowed.
+    """
+    if not PROVIDERS:
+        _init_providers()
+
+    provider = (provider or "").strip() or None
+    model = (model or "").strip() or None
+
+    if provider is None:
+        if model is None:
+            return None, None
+        provider = settings.default_provider
+
+    if provider not in PROVIDERS:
+        raise ValueError(f"Unknown provider '{provider}'. Available: {', '.join(PROVIDERS)}")
+    config = PROVIDERS[provider]
+    if not config.is_configured():
+        raise ValueError(f"The {provider} provider is not configured on this server.")
+
+    if model is None:
+        return provider, None
+    if len(model) > 200:
+        raise ValueError("Model name is too long.")
+    allowed = set(config.free_models) | {config.default_model}
+    if provider == settings.default_provider and settings.default_model:
+        allowed.add(settings.default_model)
+    if model not in allowed and not settings.allow_custom_models:
+        raise ValueError(f"Model '{model}' is not enabled for {provider}.")
+    return provider, model

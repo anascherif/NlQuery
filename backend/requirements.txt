@@ -1,36 +1,29 @@
-# FastAPI and server
-fastapi==0.115.6
-uvicorn[standard]==0.34.0
-python-multipart==0.0.20
+# Runtime dependencies (development tools live in requirements-dev.txt)
+
+# API server
+fastapi==0.168.4
+uvicorn[standard]==0.58.0
 
 # Database
-sqlalchemy==2.0.36
-pymysql==1.1.1
-cryptography==44.0.0
+sqlalchemy==2.0.59
+pymysql==1.2.4
+cryptography==51.0.1
 
-# LLM providers
-openai==2.41.1
-instructor==1.15.1
+# LLM providers (OpenAI-compatible APIs) and structured output
+openai==2.54.0
+instructor==1.18.0
+tenacity==9.2.1
+httpx==0.29.0
 
-# SQL parsing
-sqlparse==0.5.3
+# SQL parsing and analysis (guardrails)
+sqlparse==0.6.1
+sqlglot==30.41.0
 
-# Embeddings
-sentence-transformers==3.3.1
-numpy==1.26.4
+# Embeddings (schema filtering, back-translation similarity)
+sentence-transformers==6.3.0
+numpy==2.4.6
 
-# Config
-pydantic==2.10.4
-pydantic-settings==2.7.1
-python-dotenv==1.0.1
-
-# HTTP
-httpx==0.28.1
-tenacity==9.0.0
-
-# Testing
-pytest==8.3.4
-pytest-asyncio==0.25.0
-
-# Utilities
-uuid6==2024.7.10
+# Configuration
+pydantic==2.14.4
+pydantic-settings==2.16.4
+python-dotenv==1.2.4

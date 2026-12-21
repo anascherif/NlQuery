@@ -3,69 +3,83 @@ Query API Route
 
 POST /v1/query — Main endpoint for text-to-SQL processing.
 Handles the full pipeline: generation, guardrails, execution, validation.
+
+Handlers are plain `def` functions on purpose: the pipeline makes blocking
+LLM, embedding and database calls, so FastAPI runs them in its thread pool
+instead of blocking the event loop for every other request.
 """
 
+import json
 import logging
 import uuid
 from typing import Optional
 
-from fastapi import APIRouter, Header
+from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import text
 
+from api.deps import rate_limit_llm, require_session_id, resolve_target
 from api.models import (
-    QueryRequest, QueryResponse, GuardrailResponse,
-    ConfidenceResponse, ConfidenceBreakdownResponse,
     ClarificationOptionResponse,
+    ConfidenceBreakdownResponse,
+    ConfidenceResponse,
+    GuardrailResponse,
+    QueryRequest,
+    QueryResponse,
 )
-from database.connection import get_app_session, app_engine
-from database.schema_extractor import SchemaExtractor
-from database.connection_manager import create_dynamic_engine
-from database.encryption import decrypt_password
-from llm.client import LLMClient
+from database.connection import get_app_session
+from llm.client import LLMClient, NoProviderConfigured
+from llm.providers import resolve_provider_and_model
+from sql.executor import execute_query
 from sql.generator import generate_sql, resolve_ambiguity, validate_sql_syntax
 from sql.guardrails import SQLGuardrails
-from sql.executor import execute_query, execute_query_with_engine
-from sql.validator import (
-    back_translate_check, sanity_check, multi_query_validation, compute_confidence
-)
+from sql.validator import back_translate_check, compute_confidence, multi_query_validation, sanity_check
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
 
 # Shared instances
 _llm_client = LLMClient()
-_schema_extractor = SchemaExtractor(app_engine)
 _guardrails = SQLGuardrails()
 
+_UNSUPPORTED_MARKER = "can only generate SELECT"
 
-@router.post("/query", response_model=QueryResponse)
-async def process_query(
+
+@router.post("/query", response_model=QueryResponse, dependencies=[Depends(rate_limit_llm)])
+def process_query(
     request: QueryRequest,
-    x_session_id: Optional[str] = Header(default=None, alias="X-Session-ID"),
+    session_id: str = Depends(require_session_id),
 ) -> QueryResponse:
     """
     Process a natural language query through the full NLQuery pipeline.
 
     Pipeline: Question → Generate SQL → Guardrails → Execute → Validate → Respond
-
-    Args:
-        request: QueryRequest with the natural language question.
-        x_session_id: Optional session ID for history tracking.
-
-    Returns:
-        QueryResponse with SQL, results, confidence, and guardrail status.
     """
-    query_id = str(uuid.uuid4())
-    session_id = x_session_id or str(uuid.uuid4())
-    response = QueryResponse(query_id=query_id, provider=request.provider, model=request.model)
+    try:
+        provider, model = resolve_provider_and_model(request.provider, request.model)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from None
 
-    # Resolve dynamic connection if specified
-    dynamic_engine = None
-    schema_extractor = _schema_extractor
-    if request.connection_id:
-        dynamic_engine = _resolve_connection(request.connection_id, session_id)
-        if dynamic_engine:
-            schema_extractor = SchemaExtractor(dynamic_engine)
+    query_id = str(uuid.uuid4())
+    response = QueryResponse(query_id=query_id, provider=provider, model=model)
+
+    # Never silently fall back to the default database: an unknown or unsafe
+    # connection is an error (404 / 400), raised before any LLM call.
+    target = resolve_target(request.connection_id, session_id)
+    schema_extractor = target.schema_extractor
+
+    def guard(sql: str):
+        return _guardrails.check(
+            sql,
+            allowed_tables=schema_extractor.table_names(),
+            database_name=target.database_name,
+        )
+
+    def save(sql, explanation, confidence, exec_ms, status, warnings=None,
+             blocked_reason=None, row_count=None, breakdown=None):
+        _save_history(
+            query_id, session_id, request.question, sql, explanation, confidence,
+            exec_ms, status, warnings, blocked_reason, provider, model, row_count, breakdown,
+        )
 
     try:
         # ── Step 1: Handle SQL override (user manually editing SQL) ──
@@ -74,24 +88,19 @@ async def process_query(
             response.sql = sql
             response.explanation = "User-provided SQL query (manually edited)"
 
-            # Still run through guardrails
-            gr = _guardrails.check(sql)
+            # Exactly the same guardrails as generated SQL
+            gr = guard(sql)
             response.guardrail = GuardrailResponse(**gr.to_dict())
 
             if not gr.passed:
                 response.guardrail_blocked = True
-                _save_history(query_id, session_id, request.question, sql, None, 0, 0, "blocked",
-                              gr.warnings, gr.blocked_reason, request.provider, request.model)
+                save(sql, None, None, 0, "blocked", gr.warnings, gr.blocked_reason)
                 return response
 
-            if dynamic_engine:
-                exec_result = execute_query_with_engine(gr.modified_sql or sql, dynamic_engine)
-            else:
-                exec_result = execute_query(gr.modified_sql or sql)
+            exec_result = execute_query(gr.modified_sql, engine=target.engine)
             if exec_result.error:
                 response.error = exec_result.error
-                _save_history(query_id, session_id, request.question, sql, None, 0, 0, "error",
-                              gr.warnings, None, request.provider, request.model)
+                save(sql, None, None, 0, "error", gr.warnings, exec_result.error)
                 return response
 
             response.results = exec_result.rows
@@ -99,9 +108,8 @@ async def process_query(
             response.row_count = exec_result.row_count
             response.execution_time_ms = exec_result.execution_time_ms
 
-            _save_history(query_id, session_id, request.question, sql, response.explanation,
-                          None, exec_result.execution_time_ms, "success", gr.warnings, None,
-                          request.provider, request.model, exec_result.row_count)
+            save(sql, response.explanation, None, exec_result.execution_time_ms, "success",
+                 gr.warnings, None, exec_result.row_count)
             return response
 
         # ── Step 2: Generate SQL from natural language ──
@@ -109,92 +117,91 @@ async def process_query(
             question=request.question,
             schema_extractor=schema_extractor,
             llm_client=_llm_client,
-            provider=request.provider,
-            model=request.model,
+            provider=provider,
+            model=model,
         )
 
-        # ── Step 3: Check for ambiguity ──
+        # ── Step 3: Check for ambiguity / unsupported requests ──
+        unsupported_msg = next((a for a in gen_result.ambiguities if _UNSUPPORTED_MARKER in a), None)
+        if unsupported_msg:
+            response.error = unsupported_msg
+            save(None, None, None, 0, "error", [], unsupported_msg)
+            return response
+
         if gen_result.clarification_needed:
-            unsupported_msg = next((a for a in gen_result.ambiguities if "can only generate SELECT" in a), None)
-            if unsupported_msg:
-                response.error = unsupported_msg
-                _save_history(query_id, session_id, request.question, None, None, None, 0,
-                              "error", [], unsupported_msg, request.provider, request.model)
-                return response
             try:
                 clarification = resolve_ambiguity(
                     question=request.question,
                     schema_extractor=schema_extractor,
                     llm_client=_llm_client,
-                    provider=request.provider,
-                    model=request.model,
+                    provider=provider,
+                    model=model,
                 )
                 response.clarification_needed = True
                 response.clarification_options = [
                     ClarificationOptionResponse(description=opt.description, example_sql=opt.example_sql)
                     for opt in clarification.options
                 ]
-                _save_history(query_id, session_id, request.question, None, None, None, 0,
-                              "clarification", [], None, request.provider, request.model)
+                save(None, None, None, 0, "clarification")
                 return response
             except Exception as e:
                 logger.warning(f"Ambiguity resolution failed: {e}. Proceeding with generated SQL.")
+
+        if not gen_result.sql.strip():
+            response.error = "The model could not produce a query for this question. Try rephrasing it."
+            save(None, gen_result.explanation, None, 0, "error", [], response.error)
+            return response
 
         response.sql = gen_result.sql
         response.explanation = gen_result.explanation
 
         # ── Step 4: Run guardrails ──
-        gr = _guardrails.check(gen_result.sql)
+        gr = guard(gen_result.sql)
         response.guardrail = GuardrailResponse(**gr.to_dict())
 
         if not gr.passed:
             response.guardrail_blocked = True
-            _save_history(query_id, session_id, request.question, gen_result.sql, gen_result.explanation,
-                          None, 0, "blocked", gr.warnings, gr.blocked_reason, request.provider, request.model)
+            save(gen_result.sql, gen_result.explanation, None, 0, "blocked",
+                 gr.warnings, gr.blocked_reason)
             return response
 
-        # ── Step 5: Execute query ──
-        if dynamic_engine:
-            exec_result = execute_query_with_engine(gr.modified_sql or gen_result.sql, dynamic_engine)
-        else:
-            exec_result = execute_query(gr.modified_sql or gen_result.sql)
+        # ── Step 5: Execute exactly the SQL the guardrails approved ──
+        exec_result = execute_query(gr.modified_sql, engine=target.engine)
 
         if exec_result.error:
             response.error = exec_result.error
-            _save_history(query_id, session_id, request.question, gen_result.sql, gen_result.explanation,
-                          None, 0, "error", gr.warnings, None, request.provider, request.model)
+            save(gen_result.sql, gen_result.explanation, None, 0, "error",
+                 gr.warnings, exec_result.error)
             return response
 
         response.results = exec_result.rows
         response.columns = exec_result.columns
         response.row_count = exec_result.row_count
         response.execution_time_ms = exec_result.execution_time_ms
-        response.guardrail.warnings = gr.warnings
 
         # ── Step 6: Validation & confidence scoring ──
         syntax_valid, _ = validate_sql_syntax(gen_result.sql)
 
-        # Back-translation
         bt_score = back_translate_check(
-            request.question, gen_result.sql, _llm_client,
-            provider=request.provider, model=request.model,
+            request.question, gr.modified_sql, _llm_client,
+            provider=provider, model=model,
         )
 
-        # Sanity check
         sanity = sanity_check(
-            request.question, gen_result.sql, exec_result, schema_extractor, _llm_client,
-            provider=request.provider, model=request.model,
+            request.question, gr.modified_sql, exec_result, schema_extractor, _llm_client,
+            provider=provider, model=model,
         )
 
-        # Multi-query validation (optional)
         mq_result = None
         if request.enable_multi_query:
             mq_result = multi_query_validation(
                 request.question, gen_result.sql, schema_extractor, _llm_client,
-                provider=request.provider, model=request.model,
+                provider=provider, model=model,
+                executed_sql=gr.modified_sql,
+                original_results=exec_result,
+                engine=target.engine,
             )
 
-        # Compute final confidence
         confidence = compute_confidence(
             syntax_valid=syntax_valid,
             generation_confidence=gen_result.confidence_raw,
@@ -210,57 +217,28 @@ async def process_query(
         )
 
         # ── Step 7: Save to history ──
-        _save_history(
-            query_id, session_id, request.question, gen_result.sql, gen_result.explanation,
-            confidence.overall, exec_result.execution_time_ms, "success",
-            gr.warnings, None, request.provider, request.model, exec_result.row_count,
-            confidence.breakdown.model_dump(),
-        )
+        save(gen_result.sql, gen_result.explanation, confidence.overall,
+             exec_result.execution_time_ms, "success", gr.warnings, None,
+             exec_result.row_count, confidence.breakdown.model_dump())
 
+    except NoProviderConfigured as e:
+        response.error = str(e)
     except Exception as e:
         logger.error(f"Query processing error: {e}", exc_info=True)
         response.error = _translate_error(e)
+        save(response.sql, response.explanation, None, 0, "error", [], response.error)
 
     return response
-
-
-def _resolve_connection(connection_id: str, session_id: str):
-    """
-    Resolve a connection_id to a SQLAlchemy engine.
-    Returns None if the connection is not found or cannot be resolved.
-    """
-    try:
-        with get_app_session() as session:
-            result = session.execute(
-                text("""
-                    SELECT host, port, db_name, username, encrypted_password
-                    FROM database_connections
-                    WHERE id = :id AND session_id = :sid
-                """),
-                {"id": connection_id, "sid": session_id},
-            )
-            row = result.fetchone()
-            if not row:
-                logger.warning(f"Connection {connection_id} not found for session {session_id}")
-                return None
-
-        host, port, database, username, encrypted_pw = row
-        password = decrypt_password(encrypted_pw)
-        return create_dynamic_engine(host, port, database, username, password)
-    except Exception as e:
-        logger.error(f"Failed to resolve connection {connection_id}: {e}")
-        return None
 
 
 def _save_history(
     query_id: str, session_id: str, question: str, sql: Optional[str],
     explanation: Optional[str], confidence: Optional[float], execution_time_ms: float,
-    status: str, warnings: list = None, blocked_reason: str = None,
-    provider: str = None, model: str = None, row_count: int = None,
-    confidence_breakdown: dict = None,
+    status: str, warnings: Optional[list] = None, blocked_reason: Optional[str] = None,
+    provider: Optional[str] = None, model: Optional[str] = None, row_count: Optional[int] = None,
+    confidence_breakdown: Optional[dict] = None,
 ) -> None:
     """Save a query to the history table."""
-    import json
     try:
         with get_app_session() as session:
             session.execute(
@@ -275,7 +253,7 @@ def _save_history(
                     "id": query_id, "sid": session_id, "q": question, "sql": sql,
                     "exp": explanation, "conf": confidence,
                     "cb": json.dumps(confidence_breakdown) if confidence_breakdown else None,
-                    "et": int(execution_time_ms), "rc": row_count, "st": status,
+                    "et": int(execution_time_ms or 0), "rc": row_count, "st": status,
                     "gw": json.dumps(warnings or []), "br": blocked_reason,
                     "p": provider, "m": model,
                 },
@@ -285,6 +263,7 @@ def _save_history(
 
 
 def _translate_error(e: Exception) -> str:
+    """Map provider/network errors to short, user-facing messages."""
     error_str = str(e)
 
     if "402" in error_str or "Insufficient Balance" in error_str:
@@ -292,27 +271,12 @@ def _translate_error(e: Exception) -> str:
             "The LLM provider account has insufficient credits. "
             "Please add credits to your provider account or try a different provider."
         )
-
     if "401" in error_str or "Unauthorized" in error_str or "Authentication" in error_str:
-        return (
-            "The API key for the LLM provider is invalid. "
-            "Please check your API key and try again."
-        )
-
+        return "The API key for the LLM provider is invalid. Please check your API key and try again."
     if "403" in error_str or "Forbidden" in error_str:
-        return (
-            "Access denied by the LLM provider. "
-            "Your API key may not have permission to use this model."
-        )
-
+        return "Access denied by the LLM provider. Your API key may not have permission to use this model."
     if "429" in error_str or "Rate limit" in error_str:
-        return (
-            "Too many requests. Please wait a moment and try again."
-        )
-
+        return "The LLM provider is rate limiting requests. Please wait a moment and try again."
     if "timeout" in error_str.lower() or "timed out" in error_str.lower():
-        return (
-            "The request timed out. Please check your internet connection and try again."
-        )
-
+        return "The request timed out. Please try again."
     return "An unexpected error occurred. Please try again."

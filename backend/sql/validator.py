@@ -6,22 +6,55 @@ multi-query agreement, and weighted confidence scoring.
 """
 
 import logging
-from typing import Optional
+import re
+from collections import Counter
+from typing import Any, Iterable, Optional
 
-import numpy as np
 from pydantic import BaseModel, Field
 
+from database.schema_extractor import SchemaExtractor
 from llm.client import LLMClient
+from llm.embeddings import text_similarity
 from llm.prompts import (
-    BACK_TRANSLATION_SYSTEM, BACK_TRANSLATION_USER,
-    SANITY_CHECK_SYSTEM, SANITY_CHECK_USER,
-    ALTERNATIVE_QUERY_SYSTEM, ALTERNATIVE_QUERY_USER,
+    ALTERNATIVE_QUERY_SYSTEM,
+    ALTERNATIVE_QUERY_USER,
+    BACK_TRANSLATION_SYSTEM,
+    BACK_TRANSLATION_USER,
+    SANITY_CHECK_SYSTEM,
+    SANITY_CHECK_USER,
 )
 from sql.executor import ExecutionResult, execute_query
 from sql.guardrails import SQLGuardrails
-from database.schema_extractor import SchemaExtractor
 
 logger = logging.getLogger(__name__)
+
+# Values shown to the LLM are truncated: database contents are untrusted
+# and could otherwise carry long prompt-injection payloads.
+_MAX_PROMPT_VALUE = 80
+
+
+def _word_overlap(a: str, b: str) -> float:
+    """Fallback similarity when no embedding model is available."""
+    words_a = set(re.findall(r"\w+", a.lower()))
+    words_b = set(re.findall(r"\w+", b.lower()))
+    if not words_a:
+        return 0.5
+    return len(words_a & words_b) / len(words_a)
+
+
+def _truncate_rows(rows: Iterable[dict], limit: int = 3) -> list[dict]:
+    out = []
+    for row in list(rows)[:limit]:
+        out.append({
+            str(k)[:_MAX_PROMPT_VALUE]: (str(v)[:_MAX_PROMPT_VALUE] if isinstance(v, str) else v)
+            for k, v in row.items()
+        })
+    return out
+
+
+def _canonical(rows: list[dict[str, Any]]) -> Counter:
+    """Order-insensitive, column-name-insensitive view of a result set."""
+    return Counter(tuple(repr(v) for v in row.values()) for row in rows)
 
 
 class SanityResult(BaseModel):
@@ -89,25 +122,14 @@ def back_translate_check(
         if not back_translated:
             return 0.5
 
-        # Compute semantic similarity using embeddings
+        # Semantic similarity with the shared embedding model (loaded once)
+        alignment_score: Optional[float] = None
         try:
-            from sentence_transformers import SentenceTransformer
-            from config import settings
-            model_st = SentenceTransformer(settings.embedding_model)
-            embeddings = model_st.encode([original_question, back_translated])
-            cos_sim = float(np.dot(embeddings[0], embeddings[1]) / (
-                np.linalg.norm(embeddings[0]) * np.linalg.norm(embeddings[1]) + 1e-8
-            ))
-            alignment_score = max(0.0, min(1.0, cos_sim))
+            alignment_score = text_similarity(original_question, back_translated)
         except Exception as e:
             logger.warning(f"Embedding comparison failed, using fallback: {e}")
-            # Fallback: simple word overlap
-            orig_words = set(original_question.lower().split())
-            back_words = set(back_translated.lower().split())
-            if orig_words:
-                alignment_score = len(orig_words & back_words) / len(orig_words)
-            else:
-                alignment_score = 0.5
+        if alignment_score is None:
+            alignment_score = _word_overlap(original_question, back_translated)
 
         if alignment_score < 0.6:
             logger.warning(
@@ -181,7 +203,7 @@ def sanity_check(
 
     # LLM-based sanity check
     try:
-        sample_rows = str(results.rows[:3]) if results.rows else "No rows"
+        sample_rows = str(_truncate_rows(results.rows)) if results.rows else "No rows"
         null_counts = {}
         if results.rows:
             for col in results.columns:
@@ -224,6 +246,9 @@ def multi_query_validation(
     llm_client: LLMClient,
     provider: Optional[str] = None,
     model: Optional[str] = None,
+    executed_sql: Optional[str] = None,
+    original_results: Optional[ExecutionResult] = None,
+    engine: Any = None,
 ) -> MultiQueryResult:
     """
     Validate by generating and executing an alternative SQL query.
@@ -233,11 +258,14 @@ def multi_query_validation(
 
     Args:
         question: Original natural language question.
-        original_sql: The primary generated SQL.
-        schema_extractor: SchemaExtractor for context.
+        original_sql: The primary generated SQL (shown to the LLM).
+        schema_extractor: SchemaExtractor for context (target database).
         llm_client: LLMClient for alternative generation.
         provider: Optional provider override.
         model: Optional model override.
+        executed_sql: The guardrail-checked SQL that actually ran.
+        original_results: Results of executed_sql, reused instead of re-running.
+        engine: Engine of the target database (None = built-in read-only engine).
 
     Returns:
         MultiQueryResult with agreement score.
@@ -264,28 +292,49 @@ def multi_query_validation(
         alt_sql = alt_sql.strip().strip('`').strip()
         if alt_sql.startswith("```"):
             lines = alt_sql.split("\n")
-            alt_sql = "\n".join(l for l in lines if not l.startswith("```"))
+            alt_sql = "\n".join(line for line in lines if not line.startswith("```"))
 
         result.query_b = alt_sql
 
-        # Run through guardrails
+        # The alternative query goes through exactly the same guardrails,
+        # with the same table allowlist, as the primary query.
         guardrails = SQLGuardrails()
-        gr = guardrails.check(alt_sql)
+        gr = guardrails.check(
+            alt_sql,
+            allowed_tables=schema_extractor.table_names(),
+            database_name=schema_extractor.database_name,
+        )
         if not gr.passed:
             result.agreement_score = 0.5
             return result
 
-        # Execute both
-        results_a = execute_query(original_sql)
-        results_b = execute_query(gr.modified_sql or alt_sql)
+        # Only guardrail-checked SQL is ever executed, on the same database.
+        if original_results is not None:
+            results_a = original_results
+        else:
+            primary = guardrails.check(
+                executed_sql or original_sql,
+                allowed_tables=schema_extractor.table_names(),
+                database_name=schema_extractor.database_name,
+            )
+            if not primary.passed:
+                result.agreement_score = 0.0
+                return result
+            results_a = execute_query(primary.modified_sql, engine=engine)
+        results_b = execute_query(gr.modified_sql, engine=engine)
 
         if results_a.error or results_b.error:
             result.agreement_score = 0.3
             return result
 
-        # Compare
+        # Compare (row order only matters when both queries define one)
         if results_a.row_count == results_b.row_count:
-            if results_a.rows == results_b.rows:
+            ordered = "ORDER BY" in original_sql.upper() and "ORDER BY" in alt_sql.upper()
+            same = (
+                [tuple(r.values()) for r in results_a.rows] == [tuple(r.values()) for r in results_b.rows]
+                if ordered else _canonical(results_a.rows) == _canonical(results_b.rows)
+            )
+            if same:
                 result.agreement_score = 1.0
                 result.results_match = True
             else:
