@@ -1,487 +1,404 @@
 'use client';
 
-import { useState, useEffect, useCallback } from 'react';
+import { useId, useState, type FormEvent } from 'react';
+import { CheckCircle2, Database, Eye, EyeOff, Loader2, Plus, Server, Star, Trash2, Wifi, XCircle } from 'lucide-react';
+import { toast } from 'sonner';
+import { Button } from '@/components/ui/button';
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import {
-  Database, Plus, X, Eye, EyeOff, Loader2, CheckCircle2,
-  XCircle, AlertCircle, Trash2, Star, Wifi, WifiOff, Plug,
-} from 'lucide-react';
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectSeparator,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select';
 import {
-  ConnectionInfo,
-  getConnections,
   createConnection,
   deleteConnection,
-  testConnection,
+  describeError,
   setDefaultConnection,
+  testConnection,
+  type ConnectionInfo,
 } from '@/lib/api';
+import { formatMs } from '@/lib/format';
+import { cn } from '@/lib/utils';
 
-interface ConnectionManagerProps {
-  isOpen: boolean;
-  onClose: () => void;
-  sessionId: string;
-  onConnectionsChanged?: () => void;
+const SERVER_DB = '__server__';
+
+// ── Selector in the top bar ──
+
+interface SelectorProps {
+  connections: ConnectionInfo[];
+  selectedId: string | null;
+  onChange: (id: string | null) => void;
+  disabled?: boolean;
 }
 
-interface FormData {
+function statusDot(status: ConnectionInfo['status']) {
+  return cn(
+    'inline-block size-2 shrink-0 rounded-full',
+    status === 'connected' && 'bg-pass',
+    status === 'failed' && 'bg-block',
+    status === 'untested' && 'bg-caution',
+  );
+}
+
+export function ConnectionSelector({ connections, selectedId, onChange, disabled }: SelectorProps) {
+  const selected = connections.find((c) => c.id === selectedId);
+  return (
+    <Select
+      value={selectedId ?? SERVER_DB}
+      onValueChange={(v) => onChange(v === SERVER_DB ? null : v)}
+      disabled={disabled}
+    >
+      <SelectTrigger size="sm" aria-label="Database connection" className="h-8 max-w-[14rem] min-w-0 bg-raised/60 text-xs">
+        <Database className="text-primary" aria-hidden />
+        <SelectValue>
+          <span className="truncate">{selected ? selected.name : 'Server database'}</span>
+        </SelectValue>
+      </SelectTrigger>
+      <SelectContent className="min-w-[16rem]">
+        <SelectItem value={SERVER_DB} className="text-xs">
+          <Server aria-hidden />
+          Server database
+        </SelectItem>
+        {connections.length > 0 && <SelectSeparator />}
+        {connections.map((c) => (
+          <SelectItem key={c.id} value={c.id} className="text-xs">
+            <span className={statusDot(c.status)} aria-hidden />
+            <span className="truncate">{c.name}</span>
+            <span className="sr-only">, status {c.status}</span>
+            {c.is_default && <span className="ml-auto pl-2 text-2xs text-muted-foreground">default</span>}
+          </SelectItem>
+        ))}
+      </SelectContent>
+    </Select>
+  );
+}
+
+// ── Manager dialog ──
+
+interface ManagerProps {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  connections: ConnectionInfo[];
+  loading: boolean;
+  error: string | undefined;
+  onChanged: () => void;
+}
+
+interface FormState {
   name: string;
   host: string;
-  port: number;
+  port: string;
   database: string;
   username: string;
   password: string;
 }
 
-const initialFormData: FormData = {
-  name: '',
-  host: '',
-  port: 3306,
-  database: '',
-  username: '',
-  password: '',
-};
+const emptyForm: FormState = { name: '', host: '', port: '3306', database: '', username: '', password: '' };
 
-type TestState = 'idle' | 'testing' | 'success' | 'failed';
+type TestResult = { state: 'testing' } | { state: 'ok' | 'failed'; message: string; ms?: number };
 
-export function ConnectionManager({
-  isOpen,
-  onClose,
-  sessionId,
-  onConnectionsChanged,
-}: ConnectionManagerProps) {
-  const [connections, setConnections] = useState<ConnectionInfo[]>([]);
-  const [showAddForm, setShowAddForm] = useState(false);
-  const [formData, setFormData] = useState<FormData>(initialFormData);
+export function ConnectionManager({ open, onOpenChange, connections, loading, error, onChanged }: ManagerProps) {
+  const [adding, setAdding] = useState(false);
+  const [form, setForm] = useState<FormState>(emptyForm);
   const [showPassword, setShowPassword] = useState(false);
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState('');
-  const [testingId, setTestingId] = useState<string | null>(null);
-  const [testResults, setTestResults] = useState<Record<string, { state: TestState; message: string }>>({});
-  const [loading, setLoading] = useState(true);
+  const [tests, setTests] = useState<Record<string, TestResult>>({});
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
+  const formId = useId();
 
-  const fetchConnections = useCallback(async () => {
-    try {
-      setLoading(true);
-      const data = await getConnections({ sessionId });
-      setConnections(data.connections);
-    } catch (err) {
-      console.error('Failed to load connections:', err);
-    } finally {
-      setLoading(false);
-    }
-  }, [sessionId]);
+  const port = Number(form.port);
+  const portValid = Number.isInteger(port) && port >= 1 && port <= 65535;
+  const canSave =
+    !saving && form.name.trim() && form.host.trim() && form.database.trim() && form.username.trim() && form.password && portValid;
 
-  useEffect(() => {
-    if (isOpen) {
-      fetchConnections();
-    }
-  }, [isOpen, fetchConnections]);
+  const closeForm = () => {
+    setAdding(false);
+    setForm(emptyForm);
+    setSaveError('');
+    setShowPassword(false);
+  };
 
-  const handleSave = async () => {
+  const onSave = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!canSave) return;
     setSaving(true);
     setSaveError('');
-
     try {
-      await createConnection({
-        ...formData,
-        sessionId,
+      const created = await createConnection({
+        name: form.name.trim(),
+        host: form.host.trim(),
+        port,
+        database: form.database.trim(),
+        username: form.username.trim(),
+        password: form.password,
       });
-      setFormData(initialFormData);
-      setShowAddForm(false);
-      await fetchConnections();
-      onConnectionsChanged?.();
-    } catch (err: any) {
-      setSaveError(err.message || 'Failed to save connection');
+      toast.success(`Saved connection “${created.name}”`);
+      closeForm();
+      onChanged();
+    } catch (err) {
+      setSaveError(describeError(err));
     } finally {
       setSaving(false);
     }
   };
 
-  const handleTest = async (id: string) => {
-    setTestingId(id);
-    setTestResults((prev) => ({ ...prev, [id]: { state: 'testing', message: 'Testing connection...' } }));
-
+  const onTest = async (id: string) => {
+    setTests((t) => ({ ...t, [id]: { state: 'testing' } }));
     try {
-      const result = await testConnection(id, sessionId);
-      setTestResults((prev) => ({
-        ...prev,
-        [id]: {
-          state: result.success ? 'success' : 'failed',
-          message: result.message,
-        },
-      }));
-      await fetchConnections();
-    } catch (err: any) {
-      setTestResults((prev) => ({
-        ...prev,
-        [id]: { state: 'failed', message: err.message || 'Test failed' },
-      }));
+      const r = await testConnection(id);
+      setTests((t) => ({ ...t, [id]: { state: r.success ? 'ok' : 'failed', message: r.message, ms: r.response_time_ms } }));
+      onChanged();
+    } catch (err) {
+      setTests((t) => ({ ...t, [id]: { state: 'failed', message: describeError(err) } }));
+    }
+  };
+
+  const onDelete = async (conn: ConnectionInfo) => {
+    setBusyId(conn.id);
+    try {
+      await deleteConnection(conn.id);
+      toast.success(`Deleted connection “${conn.name}”`);
+      setConfirmDelete(null);
+      onChanged();
+    } catch (err) {
+      toast.error(describeError(err));
     } finally {
-      setTestingId(null);
+      setBusyId(null);
     }
   };
 
-  const handleDelete = async (id: string) => {
+  const onSetDefault = async (conn: ConnectionInfo) => {
+    setBusyId(conn.id);
     try {
-      await deleteConnection(id, sessionId);
-      await fetchConnections();
-      onConnectionsChanged?.();
+      await setDefaultConnection(conn.id);
+      toast.success(`“${conn.name}” is now your default connection`);
+      onChanged();
     } catch (err) {
-      console.error('Failed to delete connection:', err);
+      toast.error(describeError(err));
+    } finally {
+      setBusyId(null);
     }
   };
 
-  const handleSetDefault = async (id: string) => {
-    try {
-      await setDefaultConnection(id, sessionId);
-      await fetchConnections();
-      onConnectionsChanged?.();
-    } catch (err) {
-      console.error('Failed to set default:', err);
-    }
-  };
-
-  const getStatusBadge = (conn: ConnectionInfo) => {
-    const testResult = testResults[conn.id];
-    const status = testResult?.state === 'success' ? 'connected'
-      : testResult?.state === 'failed' ? 'failed'
-      : conn.status;
-
-    switch (status) {
-      case 'connected':
-        return (
-          <span className="connection-badge connection-badge-connected">
-            <CheckCircle2 size={12} />
-            Connected
-          </span>
-        );
-      case 'failed':
-        return (
-          <span className="connection-badge connection-badge-failed">
-            <XCircle size={12} />
-            Failed
-          </span>
-        );
-      default:
-        return (
-          <span className="connection-badge connection-badge-untested">
-            <AlertCircle size={12} />
-            Untested
-          </span>
-        );
-    }
-  };
-
-  if (!isOpen) return null;
+  const field = (key: keyof FormState) => ({
+    id: `${formId}-${key}`,
+    value: form[key],
+    onChange: (e: React.ChangeEvent<HTMLInputElement>) => setForm((f) => ({ ...f, [key]: e.target.value })),
+    className:
+      'h-9 w-full rounded-md border border-input bg-raised px-3 text-sm text-foreground placeholder:text-muted-foreground/70 focus-visible:border-ring',
+  });
 
   return (
-    <div className="connection-modal-overlay" onClick={onClose}>
-      <div className="connection-modal" onClick={(e) => e.stopPropagation()}>
-        {/* Header */}
-        <div className="connection-modal-header">
-          <div className="flex items-center gap-3">
-            <div className="connection-icon-wrapper">
-              <Database size={20} className="text-cyan-400" />
-            </div>
-            <div>
-              <h2 className="text-xl font-bold text-foreground">Database Connections</h2>
-              <p className="text-xs text-muted-foreground mt-0.5">
-                Manage your database connections
-              </p>
-            </div>
-          </div>
-          <button onClick={onClose} className="connection-close-btn">
-            <X size={18} />
-          </button>
-        </div>
+    <Dialog
+      open={open}
+      onOpenChange={(o) => {
+        onOpenChange(o);
+        if (!o) {
+          closeForm();
+          setConfirmDelete(null);
+        }
+      }}
+    >
+      <DialogContent className="max-h-[90dvh] gap-0 overflow-hidden border-border bg-card p-0 sm:max-w-xl">
+        <DialogHeader className="border-b border-border px-5 py-4 text-left">
+          <DialogTitle className="text-base">Database connections</DialogTitle>
+          <DialogDescription className="text-xs">
+            Saved for this browser. Passwords are sent once to the server and never shown again. Queries on every
+            connection go through the same read-only guardrails.
+          </DialogDescription>
+        </DialogHeader>
 
-        {/* Content */}
-        <div className="connection-modal-body">
-          {/* Connection List */}
-          {loading ? (
-            <div className="flex items-center justify-center py-12">
-              <Loader2 size={24} className="text-cyan-400 animate-spin" />
+        <div className="max-h-[60dvh] overflow-y-auto px-5 py-4">
+          {loading && connections.length === 0 ? (
+            <div className="flex items-center gap-2 py-8 text-muted-foreground" role="status">
+              <Loader2 className="size-4 animate-spin" aria-hidden /> Loading connections
             </div>
-          ) : connections.length === 0 && !showAddForm ? (
-            <div className="connection-empty-state">
-              <div className="connection-empty-icon">
-                <Plug size={32} className="text-muted-foreground" />
-              </div>
-              <p className="text-sm text-muted-foreground mb-1">No connections yet</p>
-              <p className="text-xs text-muted-foreground/60">
-                Add a database connection to start querying
+          ) : error && connections.length === 0 ? (
+            <p className="rounded-md border border-block/30 bg-block/10 px-3 py-2 text-xs text-block">{error}</p>
+          ) : connections.length === 0 && !adding ? (
+            <div className="py-6 text-center">
+              <p className="font-medium text-foreground">No saved connections</p>
+              <p className="mt-1 text-xs text-muted-foreground">
+                Queries run against the server database until you add your own MySQL connection.
               </p>
             </div>
           ) : (
-            <div className="connection-list">
-              {connections.map((conn) => (
-                <div key={conn.id} className="connection-card">
-                  <div className="connection-card-header">
-                    <div className="flex items-center gap-3 min-w-0">
-                      <div className={`connection-status-dot ${
-                        conn.status === 'connected' ? 'bg-emerald-400' :
-                        conn.status === 'failed' ? 'bg-red-400' : 'bg-amber-400'
-                      }`} />
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-2">
-                          <h3 className="text-sm font-semibold text-foreground truncate">
-                            {conn.name}
-                          </h3>
-                          {conn.is_default && (
-                            <span className="connection-default-badge">
-                              <Star size={10} /> Default
+            <ul className="space-y-2">
+              {connections.map((c) => {
+                const test = tests[c.id];
+                const busy = busyId === c.id;
+                return (
+                  <li key={c.id} className="rounded-lg border border-border bg-raised/50 px-3 py-2.5">
+                    <div className="flex items-start gap-3">
+                      <span className={cn(statusDot(c.status), 'mt-1.5')} aria-hidden />
+                      <div className="min-w-0 flex-1">
+                        <p className="flex items-center gap-2 font-medium text-foreground">
+                          <span className="truncate">{c.name}</span>
+                          {c.is_default && (
+                            <span className="inline-flex items-center gap-1 rounded bg-primary/10 px-1.5 text-2xs text-primary">
+                              <Star className="size-3" aria-hidden /> Default
                             </span>
                           )}
-                        </div>
-                        <p className="text-xs text-muted-foreground mt-0.5 truncate">
-                          {conn.username}@{conn.host}:{conn.port}/{conn.database}
                         </p>
+                        <p className="truncate font-mono text-xs text-muted-foreground">
+                          {c.username}@{c.host}:{c.port}/{c.database}
+                        </p>
+                        <p className="sr-only">Status: {c.status}</p>
                       </div>
                     </div>
-                    <div className="flex items-center gap-2 shrink-0">
-                      {getStatusBadge(conn)}
-                    </div>
-                  </div>
 
-                  {/* Test result message */}
-                  {testResults[conn.id] && testResults[conn.id].state !== 'idle' && (
-                    <div className={`connection-test-result ${
-                      testResults[conn.id].state === 'success' ? 'connection-test-success' :
-                      testResults[conn.id].state === 'failed' ? 'connection-test-failed' :
-                      'connection-test-loading'
-                    }`}>
-                      {testResults[conn.id].state === 'testing' && (
-                        <Loader2 size={12} className="animate-spin shrink-0" />
-                      )}
-                      {testResults[conn.id].state === 'success' && (
-                        <CheckCircle2 size={12} className="shrink-0 connection-success-check" />
-                      )}
-                      {testResults[conn.id].state === 'failed' && (
-                        <XCircle size={12} className="shrink-0" />
-                      )}
-                      <span className="text-xs truncate">{testResults[conn.id].message}</span>
-                    </div>
-                  )}
-
-                  {/* Actions */}
-                  <div className="connection-card-actions">
-                    <button
-                      onClick={() => handleTest(conn.id)}
-                      disabled={testingId === conn.id}
-                      className="connection-action-btn connection-action-test"
-                    >
-                      {testingId === conn.id ? (
-                        <Loader2 size={13} className="animate-spin" />
-                      ) : (
-                        <Wifi size={13} />
-                      )}
-                      Test
-                    </button>
-                    {!conn.is_default && (
-                      <button
-                        onClick={() => handleSetDefault(conn.id)}
-                        className="connection-action-btn connection-action-default"
+                    {test && (
+                      <p
+                        role="status"
+                        className={cn(
+                          'mt-2 flex items-center gap-1.5 text-xs',
+                          test.state === 'testing' && 'text-muted-foreground',
+                          test.state === 'ok' && 'text-pass',
+                          test.state === 'failed' && 'text-block',
+                        )}
                       >
-                        <Star size={13} />
-                        Set Default
-                      </button>
+                        {test.state === 'testing' ? (
+                          <>
+                            <Loader2 className="size-3.5 animate-spin" aria-hidden /> Testing connection
+                          </>
+                        ) : (
+                          <>
+                            {test.state === 'ok' ? <CheckCircle2 className="size-3.5" aria-hidden /> : <XCircle className="size-3.5" aria-hidden />}
+                            <span className="min-w-0 truncate">
+                              {test.message}
+                              {test.ms !== undefined && test.state === 'ok' ? ` (${formatMs(test.ms)})` : ''}
+                            </span>
+                          </>
+                        )}
+                      </p>
                     )}
-                    <button
-                      onClick={() => handleDelete(conn.id)}
-                      className="connection-action-btn connection-action-delete"
-                    >
-                      <Trash2 size={13} />
-                    </button>
-                  </div>
-                </div>
-              ))}
-            </div>
+
+                    <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                      <Button size="sm" variant="ghost" onClick={() => onTest(c.id)} disabled={test?.state === 'testing'}>
+                        <Wifi aria-hidden /> Test
+                      </Button>
+                      {!c.is_default && (
+                        <Button size="sm" variant="ghost" onClick={() => onSetDefault(c)} disabled={busy}>
+                          <Star aria-hidden /> Make default
+                        </Button>
+                      )}
+                      <span className="flex-1" />
+                      {confirmDelete === c.id ? (
+                        <span className="flex items-center gap-1.5">
+                          <span className="text-xs text-muted-foreground">Delete this connection?</span>
+                          <Button size="sm" variant="ghost" onClick={() => setConfirmDelete(null)}>
+                            Keep
+                          </Button>
+                          <Button size="sm" variant="destructive" onClick={() => onDelete(c)} disabled={busy}>
+                            {busy ? <Loader2 className="animate-spin" aria-hidden /> : <Trash2 aria-hidden />} Delete
+                          </Button>
+                        </span>
+                      ) : (
+                        <Button
+                          size="icon-sm"
+                          variant="ghost"
+                          onClick={() => setConfirmDelete(c.id)}
+                          aria-label={`Delete connection ${c.name}`}
+                          className="text-muted-foreground hover:text-block"
+                        >
+                          <Trash2 aria-hidden />
+                        </Button>
+                      )}
+                    </div>
+                  </li>
+                );
+              })}
+            </ul>
           )}
 
-          {/* Add Connection Form */}
-          {showAddForm && (
-            <div className="connection-form-container">
-              <div className="connection-form-header">
-                <h3 className="text-sm font-semibold text-foreground flex items-center gap-2">
-                  <Plus size={16} className="text-cyan-400" />
-                  New Connection
-                </h3>
-              </div>
-
-              <div className="connection-form-grid">
-                <div className="connection-form-field connection-form-field-full">
-                  <label className="connection-label">Connection Name</label>
+          {adding && (
+            <form onSubmit={onSave} className="mt-4 space-y-3 rounded-lg border border-border p-4" aria-label="New connection">
+              <p className="font-medium text-foreground">New MySQL connection</p>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-6">
+                <label className="space-y-1 sm:col-span-6" htmlFor={`${formId}-name`}>
+                  <span className="text-xs text-muted-foreground">Name</span>
+                  <input {...field('name')} placeholder="Analytics replica" maxLength={100} required autoComplete="off" />
+                </label>
+                <label className="space-y-1 sm:col-span-4" htmlFor={`${formId}-host`}>
+                  <span className="text-xs text-muted-foreground">Host</span>
+                  <input {...field('host')} placeholder="db.example.com" required autoComplete="off" spellCheck={false} />
+                </label>
+                <label className="space-y-1 sm:col-span-2" htmlFor={`${formId}-port`}>
+                  <span className="text-xs text-muted-foreground">Port</span>
                   <input
-                    type="text"
-                    value={formData.name}
-                    onChange={(e) => setFormData({ ...formData, name: e.target.value })}
-                    placeholder="e.g., Production DB"
-                    className="connection-input"
-                    id="conn-name"
+                    {...field('port')}
+                    inputMode="numeric"
+                    pattern="[0-9]*"
+                    required
+                    aria-invalid={!portValid}
                   />
-                </div>
-
-                <div className="connection-form-field">
-                  <label className="connection-label">Host</label>
-                  <input
-                    type="text"
-                    value={formData.host}
-                    onChange={(e) => setFormData({ ...formData, host: e.target.value })}
-                    placeholder="db.example.com"
-                    className="connection-input"
-                    id="conn-host"
-                  />
-                </div>
-
-                <div className="connection-form-field">
-                  <label className="connection-label">Port</label>
-                  <input
-                    type="number"
-                    value={formData.port}
-                    onChange={(e) => setFormData({ ...formData, port: parseInt(e.target.value) || 3306 })}
-                    className="connection-input"
-                    id="conn-port"
-                  />
-                </div>
-
-                <div className="connection-form-field connection-form-field-full">
-                  <label className="connection-label">Database Name</label>
-                  <input
-                    type="text"
-                    value={formData.database}
-                    onChange={(e) => setFormData({ ...formData, database: e.target.value })}
-                    placeholder="my_database"
-                    className="connection-input"
-                    id="conn-database"
-                  />
-                </div>
-
-                <div className="connection-form-field">
-                  <label className="connection-label">Username</label>
-                  <input
-                    type="text"
-                    value={formData.username}
-                    onChange={(e) => setFormData({ ...formData, username: e.target.value })}
-                    placeholder="db_user"
-                    className="connection-input"
-                    id="conn-username"
-                  />
-                </div>
-
-                <div className="connection-form-field">
-                  <label className="connection-label">Password</label>
-                  <div className="relative">
+                </label>
+                <label className="space-y-1 sm:col-span-6" htmlFor={`${formId}-database`}>
+                  <span className="text-xs text-muted-foreground">Database</span>
+                  <input {...field('database')} placeholder="sales" required autoComplete="off" spellCheck={false} />
+                </label>
+                <label className="space-y-1 sm:col-span-3" htmlFor={`${formId}-username`}>
+                  <span className="text-xs text-muted-foreground">Username</span>
+                  <input {...field('username')} placeholder="readonly_user" required autoComplete="off" spellCheck={false} />
+                </label>
+                <label className="space-y-1 sm:col-span-3" htmlFor={`${formId}-password`}>
+                  <span className="text-xs text-muted-foreground">Password</span>
+                  <span className="relative block">
                     <input
+                      {...field('password')}
                       type={showPassword ? 'text' : 'password'}
-                      value={formData.password}
-                      onChange={(e) => setFormData({ ...formData, password: e.target.value })}
-                      placeholder="••••••••"
-                      className="connection-input pr-10"
-                      id="conn-password"
+                      required
+                      autoComplete="new-password"
+                      className={cn(field('password').className, 'pr-10')}
                     />
                     <button
                       type="button"
-                      onClick={() => setShowPassword(!showPassword)}
-                      className="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-muted-foreground hover:text-foreground transition-colors"
+                      onClick={() => setShowPassword((s) => !s)}
+                      aria-label={showPassword ? 'Hide password' : 'Show password'}
+                      aria-pressed={showPassword}
+                      className="absolute top-1/2 right-1.5 -translate-y-1/2 rounded p-1.5 text-muted-foreground hover:text-foreground"
                     >
-                      {showPassword ? <EyeOff size={14} /> : <Eye size={14} />}
+                      {showPassword ? <EyeOff className="size-4" aria-hidden /> : <Eye className="size-4" aria-hidden />}
                     </button>
-                  </div>
-                </div>
+                  </span>
+                </label>
               </div>
-
+              <p className="text-xs text-muted-foreground">
+                Tip: use a MySQL user with read-only grants. The guardrails block writes, and least-privilege
+                credentials make that a second line of defence.
+              </p>
               {saveError && (
-                <div className="connection-save-error">
-                  <XCircle size={14} />
-                  <span>{saveError}</span>
-                </div>
+                <p role="alert" className="flex items-center gap-1.5 text-xs text-block">
+                  <XCircle className="size-3.5 shrink-0" aria-hidden /> {saveError}
+                </p>
               )}
-
-              <div className="connection-form-actions">
-                <button
-                  onClick={() => {
-                    setShowAddForm(false);
-                    setFormData(initialFormData);
-                    setSaveError('');
-                  }}
-                  className="connection-btn-cancel"
-                >
+              <div className="flex justify-end gap-2">
+                <Button type="button" variant="ghost" size="sm" onClick={closeForm}>
                   Cancel
-                </button>
-                <button
-                  onClick={handleSave}
-                  disabled={saving || !formData.name || !formData.host || !formData.database || !formData.username || !formData.password}
-                  className="connection-btn-save"
-                >
-                  {saving ? (
-                    <>
-                      <Loader2 size={14} className="animate-spin" />
-                      Saving...
-                    </>
-                  ) : (
-                    <>
-                      <CheckCircle2 size={14} />
-                      Save Connection
-                    </>
-                  )}
-                </button>
+                </Button>
+                <Button type="submit" size="sm" disabled={!canSave}>
+                  {saving ? <Loader2 className="animate-spin" aria-hidden /> : <CheckCircle2 aria-hidden />}
+                  {saving ? 'Saving' : 'Save connection'}
+                </Button>
               </div>
-            </div>
+            </form>
           )}
         </div>
 
-        {/* Footer */}
-        <div className="connection-modal-footer">
-          {!showAddForm && (
-            <button
-              onClick={() => setShowAddForm(true)}
-              className="connection-btn-add"
-            >
-              <Plus size={16} />
-              Add Connection
-            </button>
-          )}
-        </div>
-      </div>
-    </div>
-  );
-}
-
-
-// ── Connection Selector Dropdown ──
-
-interface ConnectionSelectorProps {
-  connections: ConnectionInfo[];
-  selectedId: string | null;
-  onChange: (id: string | null) => void;
-  loading?: boolean;
-}
-
-export function ConnectionSelector({
-  connections,
-  selectedId,
-  onChange,
-  loading,
-}: ConnectionSelectorProps) {
-  if (connections.length === 0) return null;
-
-  return (
-    <div className="connection-selector">
-      <div className="connection-selector-icon">
-        <Database size={14} className="text-cyan-400" />
-      </div>
-      <select
-        value={selectedId || ''}
-        onChange={(e) => onChange(e.target.value || null)}
-        className="connection-selector-select"
-        disabled={loading}
-        id="connection-selector"
-      >
-        <option value="" className="bg-background">Default Connection</option>
-        {connections.map((conn) => (
-          <option key={conn.id} value={conn.id} className="bg-background">
-            {conn.name} {conn.is_default ? '(Default)' : ''} — {conn.status === 'connected' ? '●' : conn.status === 'failed' ? '○' : '◌'}
-          </option>
-        ))}
-      </select>
-    </div>
+        {!adding && (
+          <div className="flex justify-end border-t border-border px-5 py-3">
+            <Button size="sm" onClick={() => setAdding(true)}>
+              <Plus aria-hidden /> Add connection
+            </Button>
+          </div>
+        )}
+      </DialogContent>
+    </Dialog>
   );
 }
