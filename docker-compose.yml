@@ -15,7 +15,7 @@ name: nlquery
 services:
   # ── MySQL Database ─────────────────────────────────────────
   mysql:
-    image: mysql:8.0
+    image: mysql:26.10
     container_name: nlquery-mysql
     restart: unless-stopped
     environment:
