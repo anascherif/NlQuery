@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/assets/banner.svg" alt="NLQuery: ask your database in plain English, get safe, validated SQL" width="100%">
+  <img src="docs/assets/banner.svg" alt="NLQuery: ask your database in plain English and get SQL you can trust" width="100%">
 </p>
 
 <p align="center">
