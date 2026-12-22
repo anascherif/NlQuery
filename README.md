@@ -21,6 +21,7 @@
   <a href="#security-model">Security model</a> ·
   <a href="#confidence-scoring">Confidence scoring</a> ·
   <a href="#api-reference">API</a> ·
+  <a href="#roadmap">Roadmap</a> ·
   <a href="SECURITY.md">Security policy</a>
 </p>
 
